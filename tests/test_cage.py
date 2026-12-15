@@ -137,7 +137,7 @@ def bal_ev(**kw):
     only its REFERENCE ({ledger_index}) for the context (F1)."""
     _COUNTER["bal"] += 1
     ev = {"account": ACCT, "network": "xahau-testnet",
-          "balance_xah": "50", "reserve_xah": "2",
+          "balance_xah": "50", "reserve_xah": "2", "owner_count": 10,
           "ledger_index": _COUNTER["bal"], "timestamp": time.time()}
     ev.update(kw)
     _CUR["reader"].balances[(ev["account"], ev["ledger_index"])] = ev
@@ -157,13 +157,22 @@ def quote_ev(**kw):
     return {"observation_id": q["observation_id"]}
 
 
-def trig(slot):
-    """Register a trusted rule-trigger record and return its id."""
+def trig(slot, prop=None, kind="one_shot", **over):
+    """Register a trusted rule-trigger record and return its id.
+    Fix round 3 shape: every record carries a validity window
+    (issued_at/expires_at) and a binding — one_shot binds the
+    proposal digest (pass prop=), recurring binds an evidence
+    observation id (pass observation_id= via over)."""
     _COUNTER["trig"] += 1
     tid = f"trig-{_COUNTER['trig']}"
-    _CUR["reader"].triggers[tid] = {
-        "trigger_id": tid, "rule_slot": slot, "account": ACCT,
-        "network": "xahau-testnet"}
+    rec = {"trigger_id": tid, "rule_slot": slot, "account": ACCT,
+           "network": "xahau-testnet", "kind": kind,
+           "issued_at": time.time() - 5,
+           "expires_at": time.time() + 3600,
+           "proposal_digest": prop["tx_sha256"] if prop else None,
+           "observation_id": None}
+    rec.update(over)
+    _CUR["reader"].triggers[tid] = rec
     return tid
 
 
@@ -237,18 +246,18 @@ def claim_tx(**kw):
     return tx
 
 
-def pay_ctx(**kw):
+def pay_ctx(prop=None, **kw):
     slot = kw.get("rule_slot", "R4")
     ctx = {"rule_slot": slot, "balance_evidence": bal_ev(),
-           "trigger_id": trig(slot)}
+           "trigger_id": trig(slot, prop=prop)}
     ctx.update(kw)
     return ctx
 
 
-def offer_ctx(**kw):
+def offer_ctx(prop=None, **kw):
     slot = kw.get("rule_slot", "R1")
     ctx = {"rule_slot": slot, "balance_evidence": bal_ev(),
-           "quote": quote_ev(), "trigger_id": trig(slot)}
+           "quote": quote_ev(), "trigger_id": trig(slot, prop=prop)}
     ctx.update(kw)
     return ctx
 
@@ -256,7 +265,7 @@ def offer_ctx(**kw):
 # ---------- positive cases ----------
 env = Env()
 prop, path = env.propose(pay_tx())
-r = env.cage.evaluate(prop, path, pay_ctx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
 check("good R4 Payment to sweep address passes, stub called once",
       r["allowed"] and env.signer.calls == 1
       and r["signature"] == "STUBSIG:" + r["tx_sha256"] and r["rid"])
@@ -270,7 +279,7 @@ check("audit log has authorization, completion, and final records",
 
 env = Env()
 prop, path = env.propose(offer_tx(), action="buy")
-r = env.cage.evaluate(prop, path, offer_ctx())
+r = env.cage.evaluate(prop, path, offer_ctx(prop=prop))
 check("good R1 OfferCreate at limit price passes, stub called once",
       r["allowed"] and env.signer.calls == 1)
 
@@ -278,7 +287,7 @@ env = Env()
 prop, path = env.propose(claim_tx(), action="claim")
 r = env.cage.evaluate(prop, path,
                       {"rule_slot": "R3", "balance_evidence": bal_ev(),
-                       "trigger_id": trig("R3")})
+                       "trigger_id": trig("R3", prop=prop)})
 check("good R3 ClaimReward passes, stub called once",
       r["allowed"] and env.signer.calls == 1)
 
@@ -289,7 +298,7 @@ cancel = {"Account": ACCT, "TransactionType": "OfferCancel",
 prop, path = env.propose(cancel, action="cancel")
 r = env.cage.evaluate(prop, path,
                       {"rule_slot": "R1", "balance_evidence": bal_ev(),
-                       "trigger_id": trig("R1")})
+                       "trigger_id": trig("R1", prop=prop)})
 check("good R1 OfferCancel passes, stub called once",
       r["allowed"] and env.signer.calls == 1)
 
@@ -442,7 +451,7 @@ env.denied("missing balance context denied, stub 0", prop, path,
 # ---------- duplicate / replay ----------
 env = Env()
 prop, path = env.propose(pay_tx())
-r1 = env.cage.evaluate(prop, path, pay_ctx())
+r1 = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
 r2 = env.cage.evaluate(prop, path, pay_ctx())
 check("duplicate tx denied, stub stays 1",
       r1["allowed"] and not r2["allowed"] and env.signer.calls == 1)
@@ -461,7 +470,7 @@ env.denied("OFF rule slot (R2) denied, stub 0", prop, path,
 # ---------- signer failure: ONLY PreResultFailure releases ----------
 env = Env(signer=A.StubSigner(fail_pre_result=True))
 prop, path = env.propose(pay_tx())
-r = env.cage.evaluate(prop, path, pay_ctx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
 state_file = env.cage.data_dir / "state.json"
 entries = json.loads(state_file.read_text())["entries"] \
     if state_file.exists() else []
@@ -485,7 +494,7 @@ class RaisingSigner:
 
 env = Env(signer=RaisingSigner())
 prop, path = env.propose(pay_tx())
-r = env.cage.evaluate(prop, path, pay_ctx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
 entries = json.loads(
     (env.cage.data_dir / "state.json").read_text())["entries"]
 claims = json.loads(env.cage.claims_path.read_text())["claims"]
@@ -580,7 +589,7 @@ prop, path = env.propose(pay_tx())
 results = []
 
 def _eval():
-    results.append(env.cage.evaluate(prop, path, pay_ctx()))
+    results.append(env.cage.evaluate(prop, path, pay_ctx(prop=prop)))
 
 threads = [threading.Thread(target=_eval) for _ in range(2)]
 for t in threads:
@@ -598,7 +607,7 @@ def _boom(claims):
     raise OSError("completion write boom")
 
 env.cage._complete_claim = _boom
-r1 = env.cage.evaluate(prop, path, pay_ctx())
+r1 = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
 claims = json.loads(env.cage.claims_path.read_text())["claims"]
 claim = claims[r1["tx_sha256"]]
 r2 = env.cage.evaluate(prop, path, pay_ctx())
@@ -702,7 +711,7 @@ env.denied("F4 resting-offer object reserve counted, stub 0",
 
 env = Env()
 prop, path = env.propose(pay_tx())
-r1 = env.cage.evaluate(prop, path, pay_ctx())
+r1 = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
 prop2, path2 = env.propose(pay_tx(Sequence=2))
 r2 = env.cage.evaluate(
     prop2, path2,
@@ -824,7 +833,7 @@ def _fail_auth(entry):
     return orig_audit(entry)
 
 env.cage._audit = _fail_auth
-r = env.cage.evaluate(prop, path, pay_ctx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
 entries = json.loads(
     (env.cage.data_dir / "state.json").read_text())["entries"]
 claims = json.loads(env.cage.claims_path.read_text())["claims"]
@@ -843,7 +852,7 @@ def _fail_final(entry):
     return orig_audit(entry)
 
 env.cage._audit = _fail_final
-r = env.cage.evaluate(prop, path, pay_ctx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
 check("F7 final audit failure is reported in the result",
       r["allowed"] and env.signer.calls == 1
       and r["audit_final_recorded"] is False)
@@ -900,7 +909,8 @@ env = Env(signer=SlowSigner())
 prop, path = env.propose(pay_tx())
 holder = []
 t = threading.Thread(
-    target=lambda: holder.append(env.cage.evaluate(prop, path, pay_ctx())))
+    target=lambda: holder.append(
+        env.cage.evaluate(prop, path, pay_ctx(prop=prop))))
 t.start()
 active_claim = None
 for _ in range(100):
@@ -937,7 +947,7 @@ check("F2r journal reconciliation requires operator authority",
       and env.cage.reconcile_journal(proof=OP_TOKEN) is True
       and not env.cage.journal_path.exists())
 prop, path = env.propose(pay_tx())
-r = env.cage.evaluate(prop, path, pay_ctx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
 check("F2r evaluation passes after journal reconciliation",
       r["allowed"] and env.signer.calls == 1)
 
@@ -986,7 +996,7 @@ check("F3r init marker bound to a different account denies, stub 0",
 env = Env()
 env.cage.pre_handoff_hook = lambda: env.cage.engage_kill("drill kill")
 prop, path = env.propose(pay_tx())
-r = env.cage.evaluate(prop, path, pay_ctx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
 claims = json.loads(env.cage.claims_path.read_text())["claims"]
 check("F3r kill before signer handoff prevents the signer call",
       not r["allowed"] and env.signer.calls == 0
@@ -998,11 +1008,18 @@ check("F3r unverifiable outcome is refused (no caller verdicts)",
 
 # ---------- F4: cumulative pending offer reserves -------------------
 env = Env()
-view = bal_ev(balance_xah="16", reserve_xah="2")
+# Fix round 3 (SOL's note): amounts are chosen so the two native
+# debits + pending commitment ALONE pass the floor (23.3 - 20.00003
+# = 3.29997 >= 3.2 required without prior reserves) — the denial
+# is driven by the first offer's 0.2 reserve commitment, which
+# raises the requirement to 3.4.
+view = bal_ev(balance_xah="23.3", reserve_xah="2")
 prop, path = env.propose(offer_tx(), action="buy")
-r1 = env.cage.evaluate(prop, path, offer_ctx(balance_evidence=view))
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view))
 prop2, path2 = env.propose(offer_tx(Sequence=2), action="buy")
-r2 = env.cage.evaluate(prop2, path2, offer_ctx(balance_evidence=view))
+r2 = env.cage.evaluate(prop2, path2,
+                       offer_ctx(prop=prop2, balance_evidence=view))
 check("F4r second offer counts the first offer's pending reserve",
       r1["allowed"] and not r2["allowed"] and env.signer.calls == 1
       and any("pending offer reserves" in d for d in r2["denials"]))
@@ -1010,19 +1027,23 @@ check("F4r second offer counts the first offer's pending reserve",
 env = Env()
 view = bal_ev(balance_xah="30", reserve_xah="2")
 prop, path = env.propose(offer_tx(), action="buy")
-r1 = env.cage.evaluate(prop, path, offer_ctx(balance_evidence=view))
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view))
 prop2, path2 = env.propose(offer_tx(Sequence=2), action="buy")
-r2 = env.cage.evaluate(prop2, path2, offer_ctx(balance_evidence=view))
+r2 = env.cage.evaluate(prop2, path2,
+                       offer_ctx(prop=prop2, balance_evidence=view))
 check("F4r two offers pass when headroom covers cumulative reserves",
       r1["allowed"] and r2["allowed"] and env.signer.calls == 2)
 
 env = Env()
 view = bal_ev(balance_xah="13.25", reserve_xah="2")
 prop, path = env.propose(offer_tx(), action="buy")
-r1 = env.cage.evaluate(prop, path, offer_ctx(balance_evidence=view))
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view))
 prop2, path2 = env.propose(claim_tx(Fee="100000"), action="claim")
 r2 = env.cage.evaluate(prop2, path2,
-                       {"rule_slot": "R3", "trigger_id": trig("R3"),
+                       {"rule_slot": "R3",
+                        "trigger_id": trig("R3", prop=prop2),
                         "balance_evidence": view})
 check("F4r fee-only tx after an offer counts its pending reserve",
       r1["allowed"] and not r2["allowed"] and env.signer.calls == 1
@@ -1067,7 +1088,7 @@ pol["spend_limits"]["XAH"]["per_tx"] = "1"
 cfg["max_fee_drops"] = 1
 cfg["rules"]["R4"]["on"] = False
 prop, path = env.propose(pay_tx())
-r = env.cage.evaluate(prop, path, pay_ctx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
 check("F6r post-construction mutation of inputs has no effect",
       r["allowed"] and env.signer.calls == 1)
 
@@ -1075,7 +1096,7 @@ check("F6r post-construction mutation of inputs has no effect",
 env = Env()
 prop, path = env.propose(pay_tx())
 env.cage._complete_claim = _boom
-r = env.cage.evaluate(prop, path, pay_ctx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
 claims = json.loads(env.cage.claims_path.read_text())["claims"]
 check("F7r claim-store completion failure: fields separate, "
       "token withheld, claim unresolved",
@@ -1095,7 +1116,7 @@ def _fail_completion_audit(entry):
     return orig_audit(entry)
 
 env.cage._audit = _fail_completion_audit
-r = env.cage.evaluate(prop, path, pay_ctx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
 claims = json.loads(env.cage.claims_path.read_text())["claims"]
 check("F7r completion-AUDIT failure: token withheld, claim retained",
       r["allowed"] and not r["usable"] and r["signature"] is None
@@ -1114,11 +1135,445 @@ def _fail_final_audit(entry):
     return orig_audit(entry)
 
 env.cage._audit = _fail_final_audit
-r = env.cage.evaluate(prop, path, pay_ctx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
 check("F7r final-audit failure: usable result, flag reports it",
       r["allowed"] and r["usable"]
       and r["audit_final_recorded"] is False
       and r["completion_recorded"] is True and env.signer.calls == 1)
+
+# =====================================================================
+# SOL fix round 3 (REVISE on 8b6d0d7) — remainders F1-F6 (F7 closed)
+# =====================================================================
+
+# ---------- F1rr: trigger validity window + binding ------------------
+env = Env()
+prop, path = env.propose(pay_tx())
+env.denied("F1rr expired trigger denied, stub 0", prop, path,
+           pay_ctx(trigger_id=trig(
+               "R4", prop=prop, issued_at=time.time() - 7200,
+               expires_at=time.time() - 3600)))
+
+env = Env()
+prop, path = env.propose(pay_tx())
+env.denied("F1rr not-yet-valid trigger denied, stub 0", prop, path,
+           pay_ctx(trigger_id=trig(
+               "R4", prop=prop, issued_at=time.time() + 600,
+               expires_at=time.time() + 3600)))
+
+env = Env()
+prop, path = env.propose(pay_tx())
+tid = trig("R4", prop=prop)
+del env.reader.triggers[tid]["expires_at"]
+env.denied("F1rr trigger without a validity window denied, stub 0",
+           prop, path, pay_ctx(trigger_id=tid))
+
+env = Env()
+prop, path = env.propose(pay_tx())
+prop_other, _ = env.propose(pay_tx(Sequence=9))
+env.denied("F1rr one-shot trigger bound to another digest denied, "
+           "stub 0", prop, path,
+           pay_ctx(trigger_id=trig("R4", prop=prop_other)))
+
+env = Env(signer=A.StubSigner(fail_pre_result=True))
+prop, path = env.propose(pay_tx())
+tid = trig("R4", prop=prop)
+r1 = env.cage.evaluate(prop, path, pay_ctx(prop=prop, trigger_id=tid))
+r2 = env.cage.evaluate(prop, path, pay_ctx(prop=prop, trigger_id=tid))
+check("F1rr one-shot trigger is consumed by the first claim",
+      not r1["allowed"] and not r2["allowed"]
+      and env.signer.calls == 1
+      and any("consumed" in d for d in r2["denials"]))
+
+env = Env()
+q = quote_ev()
+tid = trig("R1", kind="recurring", observation_id=q["observation_id"])
+prop, path = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop, path, offer_ctx(trigger_id=tid, quote=q))
+prop2, path2 = env.propose(offer_tx(Sequence=2), action="buy")
+r2 = env.cage.evaluate(prop2, path2, offer_ctx(trigger_id=tid, quote=q))
+check("F1rr recurring trigger bound to the decision's evidence "
+      "authorizes repeated decisions on that evidence",
+      r1["allowed"] and r2["allowed"] and env.signer.calls == 2)
+
+env = Env()
+tid = trig("R1", kind="recurring", observation_id="obs-someone-else")
+prop, path = env.propose(offer_tx(), action="buy")
+env.denied("F1rr recurring trigger bound to other evidence denied, "
+           "stub 0", prop, path, offer_ctx(trigger_id=tid))
+
+# ---------- F1rr: proposal snapshot + stub-result binding ------------
+env = Env()
+prop, path = env.propose(pay_tx())
+digest0 = prop["tx_sha256"]
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+prop["tx"]["Amount"] = C.xah_to_drops(Decimal("999"))  # caller mutates
+check("F1rr snapshot: signed digest/token are the approved "
+      "snapshot's, unaffected by later caller mutation",
+      r["allowed"] and env.signer.signed == [digest0]
+      and r["signature"] == "STUBSIG:" + digest0
+      and r["tx_sha256"] == digest0)
+
+
+class MutatingSigner:
+    """Mutates the tx object it is handed and returns a token over
+    the MUTATED bytes: the cage must treat the result as uncertain
+    (it is not a signature over the approved snapshot)."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def sign(self, tx):
+        self.calls += 1
+        tx["Fee"] = "999999"
+        return "STUBSIG:" + C.tx_sha256(tx)
+
+
+env = Env(signer=MutatingSigner())
+prop, path = env.propose(pay_tx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+claims = json.loads(env.cage.claims_path.read_text())["claims"]
+check("F1rr signer token mismatch: uncertain, claim unresolved, "
+      "caller's tx untouched (signer got its own copy)",
+      env.signer.calls == 1 and not r["usable"]
+      and r["signature"] is None
+      and claims[r["tx_sha256"]]["status"] == "unresolved"
+      and prop["tx"]["Fee"] == "15")
+
+# ---------- F2rr: abandoned claimed/active claims --------------------
+def _second_instance(env):
+    return A.Cage(env.tmp / "cage", policy(), cage_config(),
+                  signer=A.StubSigner(), evidence_reader=env.reader,
+                  clock=env.clock,
+                  operator_verifier=lambda p: p == OP_TOKEN,
+                  outcome_verifier=lambda oid: None)
+
+
+env = Env()
+prop, path = env.propose(pay_tx())
+
+def _crash_hook():
+    raise KeyboardInterrupt()
+
+env.cage.pre_handoff_hook = _crash_hook
+crashed = False
+try:
+    env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+except KeyboardInterrupt:
+    crashed = True
+claims = json.loads(env.cage.claims_path.read_text())["claims"]
+claim = claims[prop["tx_sha256"]]
+own = env.cage.reconcile_claim(prop["tx_sha256"], "release",
+                               proof=OP_TOKEN, rid=claim["rid"],
+                               claim_id=claim["claim_id"])
+cage_b = _second_instance(env)
+ok_b = cage_b.reconcile_claim(prop["tx_sha256"], "release",
+                              proof=OP_TOKEN, rid=claim["rid"],
+                              claim_id=claim["claim_id"])
+entries = json.loads(
+    (env.cage.data_dir / "state.json").read_text())["entries"]
+claims = json.loads(env.cage.claims_path.read_text())["claims"]
+check("F2rr abandoned CLAIMED claim: live owner fenced, a new "
+      "instance reconciles it after the owner is gone",
+      crashed and claim["status"] == "claimed" and own is False
+      and ok_b is True
+      and claims[prop["tx_sha256"]]["status"] == "released"
+      and entries == [])
+
+
+class CrashSigner:
+    """Dies (BaseException) mid-handoff: the claim is left ACTIVE."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def sign(self, tx):
+        self.calls += 1
+        raise KeyboardInterrupt()
+
+
+env = Env(signer=CrashSigner())
+prop, path = env.propose(pay_tx())
+crashed = False
+try:
+    env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+except KeyboardInterrupt:
+    crashed = True
+claims = json.loads(env.cage.claims_path.read_text())["claims"]
+claim = claims[prop["tx_sha256"]]
+own = env.cage.reconcile_claim(prop["tx_sha256"], "release",
+                               proof=OP_TOKEN, rid=claim["rid"],
+                               claim_id=claim["claim_id"])
+cage_b = _second_instance(env)
+ok_b = cage_b.reconcile_claim(prop["tx_sha256"], "complete",
+                              proof=OP_TOKEN, rid=claim["rid"],
+                              claim_id=claim["claim_id"])
+claims = json.loads(env.cage.claims_path.read_text())["claims"]
+check("F2rr abandoned ACTIVE claim: live owner fenced, a new "
+      "instance reconciles it after the owner is gone",
+      crashed and claim["status"] == "active" and own is False
+      and ok_b is True
+      and claims[prop["tx_sha256"]]["status"] == "completed")
+
+# ---------- F2rr: journal recovery at each write boundary ------------
+def _journal(intent_id, digest, rid=None, claim_id="c-journal"):
+    return {"status": "intent", "intent_id": intent_id,
+            "tx_sha256": digest, "claim_id": claim_id, "rid": rid,
+            "rule_slot": "R4", "spends": {"XAH": "5"},
+            "offer_reserve_increase": "0",
+            "balance_ledger_index": 1000,
+            "owner_count_at_decision": 10, "offer_objects": 0,
+            "owner_token": "dead-instance", "owner_pid": 99999,
+            "ts": time.time()}
+
+
+# boundary 1: crash between journal write and tracker call —
+# no reservation exists, the journal clears safely, evaluation runs
+env = Env()
+(env.cage.journal_path).write_text(json.dumps(
+    _journal("intent-b1", "cd" * 32)))
+prop, path = env.propose(pay_tx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+check("F2rr boundary 1 (intent only): journal cleared, evaluation "
+      "proceeds", r["allowed"] and env.signer.calls == 1
+      and not env.cage.journal_path.exists())
+
+# boundary 2: crash between tracker call and claim write — a bound
+# reservation exists with no claim: recovery ADOPTS it as unresolved
+env = Env()
+digest_b2 = "ef" * 32
+(env.cage.data_dir / "state.json").write_text(json.dumps({"entries": [
+    {"rid": "r-adopt", "ts": int(time.time()), "asset": "XAH",
+     "amount": "5.000015", "status": "pending", "tx_hash": digest_b2,
+     "last_ledger": 999999}]}))
+(env.cage.journal_path).write_text(json.dumps(
+    _journal("intent-b2", digest_b2, claim_id="c-adopt")))
+prop, path = env.propose(pay_tx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+calls_at_adoption = env.signer.calls
+claims = json.loads(env.cage.claims_path.read_text())["claims"]
+adopted = claims.get(digest_b2) or {}
+rec = env.cage.reconcile_claim(digest_b2, "release", proof=OP_TOKEN,
+                               rid="r-adopt", claim_id="c-adopt")
+entries = json.loads(
+    (env.cage.data_dir / "state.json").read_text())["entries"]
+prop2, path2 = env.propose(pay_tx(Sequence=2))
+r2 = env.cage.evaluate(prop2, path2, pay_ctx(prop=prop2))
+check("F2rr boundary 2 (reservation, no claim): adopted as "
+      "unresolved, operator releases it, evaluation proceeds",
+      not r["allowed"] and calls_at_adoption == 0
+      and adopted.get("status") == "unresolved"
+      and adopted.get("rid") == "r-adopt" and rec is True
+      and entries == [] and r2["allowed"])
+
+# boundary 3: crash between claim write and journal cleanup — the
+# claim landed: journal clears, its reservation is NEVER released
+env = Env()
+digest_b3 = "ab" * 32
+(env.cage.data_dir / "state.json").write_text(json.dumps({"entries": [
+    {"rid": "r-live", "ts": int(time.time()), "asset": "XAH",
+     "amount": "5", "status": "pending", "tx_hash": digest_b3,
+     "last_ledger": 999999}]}))
+(env.cage.claims_path).write_text(json.dumps(
+    {"schema_version": 1, "claims": {digest_b3: {
+        "status": "claimed", "claim_id": "c-live", "rid": "r-live",
+        "ts": time.time(), "rule_slot": "R4", "spends": {"XAH": "5"},
+        "offer_reserve_increase": "0", "balance_ledger_index": 1000,
+        "handoff_token": None, "signature": None}}}))
+(env.cage.journal_path).write_text(json.dumps(
+    _journal("intent-b3", digest_b3, rid="r-live",
+             claim_id="c-live")))
+prop, path = env.propose(pay_tx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+entries = json.loads(
+    (env.cage.data_dir / "state.json").read_text())["entries"]
+claims = json.loads(env.cage.claims_path.read_text())["claims"]
+check("F2rr boundary 3 (claim landed): journal cleared, live "
+      "claim's reservation NOT released, evaluation proceeds",
+      r["allowed"] and not env.cage.journal_path.exists()
+      and any(e["rid"] == "r-live" and e["status"] == "pending"
+              for e in entries)
+      and claims[digest_b3]["status"] == "claimed")
+
+# sync failure after reserve: a persistence failure — journal is
+# retained, recovery adopts, operator releases, evaluation proceeds
+env = Env()
+prop, path = env.propose(pay_tx())
+
+def _fsync_boom(p):
+    raise OSError("fsync boom")
+
+env.cage._fsync_path = _fsync_boom
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+journal_kept = env.cage.journal_path.exists()
+del env.cage._fsync_path
+rec_j = env.cage.reconcile_journal(proof=OP_TOKEN)
+claims = json.loads(env.cage.claims_path.read_text())["claims"]
+adopted = claims.get(prop["tx_sha256"]) or {}
+rec_c = env.cage.reconcile_claim(
+    prop["tx_sha256"], "release", proof=OP_TOKEN,
+    rid=adopted.get("rid"), claim_id=adopted.get("claim_id"))
+r2 = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+check("F2rr tracker sync failure is a persistence failure: denied, "
+      "journal retained, adoption + release recover it",
+      not r["allowed"] and env.signer.calls == 1 and journal_kept
+      and rec_j is True and adopted.get("status") == "unresolved"
+      and rec_c is True and r2["allowed"])
+
+# ---------- F3rr: synchronized handoff + kill evidence ---------------
+class BlockingSigner(A.StubSigner):
+    def __init__(self):
+        super().__init__()
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def sign(self, tx):
+        self.started.set()
+        self.release.wait(5)
+        return super().sign(tx)
+
+
+env = Env(signer=BlockingSigner())
+prop, path = env.propose(pay_tx())
+holder = []
+t = threading.Thread(target=lambda: holder.append(
+    env.cage.evaluate(prop, path, pay_ctx(prop=prop))))
+t.start()
+started = env.signer.started.wait(2)
+kill_done = []
+kt = threading.Thread(target=lambda: kill_done.append(
+    env.cage.engage_kill("mid-call kill")))
+kt.start()
+time.sleep(0.3)
+mid_blocked = started and kt.is_alive() \
+    and not env.cage.kill_path.exists()
+env.signer.release.set()
+t.join()
+kt.join()
+check("F3rr kill attempted DURING the stub call cannot take effect "
+      "until the call completes; the authorized call finishes",
+      mid_blocked and holder[0]["allowed"] and env.signer.calls == 1
+      and kill_done == [True] and env.cage.kill_path.exists())
+
+env = Env()
+env.cage.kill_path = env.tmp / "no-such-dir" / "KILL"
+
+def _write_boom(path, obj):
+    raise OSError("write boom")
+
+env.cage._atomic_write_json = _write_boom
+raised = False
+try:
+    env.cage.engage_kill("drill")
+except OSError:
+    raised = True
+audit_text = env.cage.audit_path.read_text() \
+    if env.cage.audit_path.exists() else ""
+check("F3rr kill with both write routes failing reports failure, "
+      "never kill_engaged",
+      raised and '"kill_engaged"' not in audit_text
+      and '"kill_failed"' in audit_text)
+
+# ---------- F4rr: reflection needs owner-count evidence --------------
+env = Env()
+view1 = bal_ev(balance_xah="13.25", reserve_xah="2", owner_count=10)
+prop, path = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view1))
+view2 = bal_ev(balance_xah="13.25", reserve_xah="2", owner_count=10)
+prop2, path2 = env.propose(claim_tx(Fee="100000"), action="claim")
+r2 = env.cage.evaluate(prop2, path2,
+                       {"rule_slot": "R3",
+                        "trigger_id": trig("R3", prop=prop2),
+                        "balance_evidence": view2})
+check("F4rr newer ledger WITHOUT owner-count reflection still "
+      "counts the earlier offer's reserve",
+      r1["allowed"] and not r2["allowed"] and env.signer.calls == 1
+      and any("pending offer reserves" in d for d in r2["denials"]))
+
+env = Env()
+view1 = bal_ev(balance_xah="13.25", reserve_xah="2", owner_count=10)
+prop, path = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view1))
+view2 = bal_ev(balance_xah="13.25", reserve_xah="2", owner_count=11)
+prop2, path2 = env.propose(claim_tx(Fee="100000"), action="claim")
+r2 = env.cage.evaluate(prop2, path2,
+                       {"rule_slot": "R3",
+                        "trigger_id": trig("R3", prop=prop2),
+                        "balance_evidence": view2})
+check("F4rr newer ledger WITH owner-count reflection releases "
+      "the earlier offer's reserve",
+      r1["allowed"] and r2["allowed"] and env.signer.calls == 2)
+
+env = Env(signer=RaisingSigner())
+view1 = bal_ev(balance_xah="13.25", reserve_xah="2", owner_count=10)
+prop, path = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view1))
+view2 = bal_ev(balance_xah="13.25", reserve_xah="2", owner_count=10)
+prop2, path2 = env.propose(claim_tx(Fee="100000"), action="claim")
+r2 = env.cage.evaluate(prop2, path2,
+                       {"rule_slot": "R3",
+                        "trigger_id": trig("R3", prop=prop2),
+                        "balance_evidence": view2})
+check("F4rr an UNRESOLVED claim's reserve also survives a newer "
+      "ledger index without reflection",
+      not r1["allowed"] and not r2["allowed"]
+      and env.signer.calls == 1
+      and any("pending offer reserves" in d for d in r2["denials"]))
+
+# ---------- F5rr: wire-format boundaries ------------------------------
+check("F5rr wire minimum 1000000000000000e-96 accepts",
+      A._ledger_representable(Decimal("1000000000000000e-96")))
+check("F5rr just below the wire minimum denies",
+      not A._ledger_representable(Decimal("999999999999999e-96")))
+check("F5rr wire maximum 9999999999999999e80 accepts",
+      A._ledger_representable(Decimal("9999999999999999e80")))
+check("F5rr just above the wire maximum denies",
+      not A._ledger_representable(Decimal("1000000000000000e81")))
+check("F5rr 17 significant digits deny even though rounding "
+      "would fit", not A._ledger_representable(
+          Decimal("1.0000000000000001")))
+check("F5rr trailing zeros strip exactly (no rounding): "
+      "1.5000000000000000 accepts",
+      A._ledger_representable(Decimal("1.5000000000000000")))
+
+env = Env()
+prop, path = env.propose(offer_tx(
+    TakerPays={"currency": EURGH, "issuer": ISS, "value": "1e-82"}),
+    action="buy")
+env.denied("F5rr issued amount below the wire minimum denied, "
+           "stub 0", prop, path, offer_ctx())
+
+# ---------- F6rr: normalization collisions take the minimum ----------
+def _alias_policy(reverse):
+    pair = [(f"{EURGH}.{ISS}", {"per_tx": "25", "per_day": "100"}),
+            (f"EURGH.{ISS}", {"per_tx": "3", "per_day": "100"})]
+    if reverse:
+        pair = pair[::-1]
+    limits = {"XAH": {"per_tx": "25", "per_day": "100"}}
+    for k, v in pair:
+        limits[k] = v
+    return policy(spend_limits=limits)
+
+
+env_a = Env(pol=_alias_policy(False))
+env_b = Env(pol=_alias_policy(True))
+check("F6rr colliding aliases resolve to the minimum in BOTH "
+      "orders (policy table)",
+      env_a.cage.effective_limits[ACCUM]["per_tx"] == Decimal("3")
+      and env_b.cage.effective_limits[ACCUM]["per_tx"] == Decimal("3"))
+for env in (env_a, env_b):
+    prop, path = env.propose(pay_tx(
+        Amount={"currency": EURGH, "issuer": ISS, "value": "5"}))
+    env.denied("F6rr the tighter colliding limit is enforced, "
+               "stub 0", prop, path, pay_ctx())
+
+env = Env(cfg=cage_config(spend_limits={
+    f"{EURGH}.{ISS}": {"per_tx": "25", "per_day": "100"},
+    f"EURGH.{ISS}": {"per_tx": "3", "per_day": "100"}}))
+check("F6rr colliding aliases resolve to the minimum (cage table)",
+      env.cage.effective_limits[ACCUM]["per_tx"] == Decimal("3"))
 
 failed = [n for n, ok in PASS if not ok]
 print(f"\n{len(PASS) - len(failed)}/{len(PASS)} cage tests passed")
