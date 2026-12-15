@@ -2414,12 +2414,15 @@ claims_mid = json.loads(env.cage.claims_path.read_text())
 mid_claim = claims_mid["claims"][r1["tx_sha256"]]
 nothing_persisted = (
     "outcome-atomic" not in state_mid["outcomes"]
-    and "outcome-atomic" not in
-    claims_mid.get("processed_outcomes", [])
+    and A._find_receipt(
+        claims_mid.get("processed_outcomes", []),
+        "outcome-atomic") is None
     and "reserve_released_by" not in mid_claim)
 st = env.cage.record_outcome("outcome-atomic")
 claims_done = json.loads(env.cage.claims_path.read_text())
 done_claim = claims_done["claims"][r1["tx_sha256"]]
+done_receipt = A._find_receipt(
+    claims_done.get("processed_outcomes", []), "outcome-atomic")
 st2 = env.cage.record_outcome("outcome-atomic")
 check("F4rrrr claims-write failure during record_outcome "
       "persists NOTHING (no processed receipt, no release, no "
@@ -2428,7 +2431,14 @@ check("F4rrrr claims-write failure during record_outcome "
       r1["allowed"] and raised and nothing_persisted
       and st["failure_streak"] == 1
       and A._valid_release_record(done_claim["reserve_released_by"])
-      and "outcome-atomic" in claims_done["processed_outcomes"]
+      and done_claim["reserve_released_by"]["claim_id"]
+      == r1["claim_id"]
+      and done_claim["reserve_released_by"]["tx_sha256"]
+      == r1["tx_sha256"]
+      and done_receipt is not None
+      and done_receipt["claim_id"] == r1["claim_id"]
+      and done_receipt["tx_sha256"] == r1["tx_sha256"]
+      and done_receipt["result"] == "validated_failure"
       and st2["failure_streak"] == 1)
 
 env = Env()
@@ -2449,6 +2459,214 @@ check("F4rrrr a malformed persisted release record is a state "
       r1["allowed"] and not r2["allowed"] and env.signer.calls == 1
       and any("malformed reserve release" in d
               for d in r2["denials"]))
+
+# ---------- F4rrrrr: outcome ordering — SOL's exact regression --------
+# Two recorded failures; the THIRD outcome is interrupted AFTER
+# the claims commit and BEFORE the state commit. On the old code
+# the next evaluation saw two failures with released headroom and
+# could reach the stub. Now the pending intent is recovered
+# before authorization: the new cage blocks the stub call, the
+# outcome is applied exactly once, and the kill is engaged.
+env = Env()
+env.reg_outcome("fail-one", "failure")
+env.cage.record_outcome("fail-one")
+env.reg_outcome("fail-two", "failure")
+st_two = env.cage.record_outcome("fail-two")
+view = bal_ev(balance_xah="13.25", reserve_xah="2")
+prop, path = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view))
+env.reg_outcome("fail-three", {
+    "result": "validated_failure", "claim_id": r1["claim_id"],
+    "tx_sha256": r1["tx_sha256"]})
+orig_awj = A.Cage._atomic_write_json
+
+def _state_write_boom2(path_, obj):
+    if Path(path_) == env.cage.state_path:
+        raise OSError("state write boom")
+    return orig_awj(path_, obj)
+
+env.cage._atomic_write_json = _state_write_boom2
+raised = False
+try:
+    env.cage.record_outcome("fail-three")
+except OSError:
+    raised = True
+del env.cage._atomic_write_json
+claims_mid = json.loads(env.cage.claims_path.read_text())
+mid_claim = claims_mid["claims"][r1["tx_sha256"]]
+state_mid = json.loads(env.cage.state_path.read_text())
+mid_split = (
+    A._valid_release_record(mid_claim.get("reserve_released_by"))
+    and A._find_receipt(claims_mid.get("processed_outcomes", []),
+                        "fail-three") is not None
+    and state_mid["failure_streak"] == 2
+    and state_mid["killed"] is False
+    and env.cage.outcome_journal_path.exists())
+cage2 = A.Cage(
+    env.cage.data_dir, policy(), cage_config(), signer=env.signer,
+    evidence_reader=env.reader, clock=env.clock,
+    operator_verifier=lambda proof: proof == OP_TOKEN,
+    outcome_verifier=lambda oid: env.outcomes.get(oid))
+state_after = json.loads(cage2.state_path.read_text())
+engaged_after, kerr_after = cage2._kill_engaged()
+prop2, path2 = env.propose(
+    pay_tx(Sequence=2, Amount=C.xah_to_drops(Decimal("0.1"))))
+r_next = cage2.evaluate(prop2, path2,
+                        pay_ctx(prop=prop2, balance_evidence=view))
+st_again = cage2.record_outcome("fail-three")
+check("F4rrrrr third outcome interrupted between the claims and "
+      "state commits: a NEW cage recovers the intent before "
+      "authorizing — the next stub call is blocked, the kill is "
+      "engaged after recovery, and the outcome applies exactly "
+      "once",
+      st_two["failure_streak"] == 2 and r1["allowed"] and raised
+      and mid_split
+      and not env.cage.outcome_journal_path.exists()
+      and state_after["failure_streak"] == 3
+      and state_after["killed"] is True
+      and engaged_after is True and kerr_after is None
+      and not r_next["allowed"] and env.signer.calls == 1
+      and any("kill switch" in d for d in r_next["denials"])
+      and st_again["failure_streak"] == 3)
+
+# ---------- F4rrrrr: interruption between intent and claims commit ----
+env = Env()
+view = bal_ev(balance_xah="13.25", reserve_xah="2")
+prop, path = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view))
+env.reg_outcome("outcome-early-crash", {
+    "result": "validated_failure", "claim_id": r1["claim_id"],
+    "tx_sha256": r1["tx_sha256"]})
+orig_awj = A.Cage._atomic_write_json
+
+def _claims_write_boom2(path_, obj):
+    if Path(path_) == env.cage.claims_path:
+        raise OSError("claims write boom")
+    return orig_awj(path_, obj)
+
+env.cage._atomic_write_json = _claims_write_boom2
+raised = False
+try:
+    env.cage.record_outcome("outcome-early-crash")
+except OSError:
+    raised = True
+del env.cage._atomic_write_json
+claims_mid = json.loads(env.cage.claims_path.read_text())
+state_mid = json.loads(env.cage.state_path.read_text())
+nothing_applied = (
+    "reserve_released_by" not in
+    claims_mid["claims"][r1["tx_sha256"]]
+    and A._find_receipt(claims_mid.get("processed_outcomes", []),
+                        "outcome-early-crash") is None
+    and state_mid["failure_streak"] == 0
+    and env.cage.outcome_journal_path.exists())
+prop2, path2 = env.propose(
+    pay_tx(Sequence=2, Amount=C.xah_to_drops(Decimal("0.1"))))
+r2 = env.cage.evaluate(prop2, path2,
+                       pay_ctx(prop=prop2, balance_evidence=view))
+state_done = json.loads(env.cage.state_path.read_text())
+claims_done = json.loads(env.cage.claims_path.read_text())
+done_claim = claims_done["claims"][r1["tx_sha256"]]
+done_receipt = A._find_receipt(
+    claims_done.get("processed_outcomes", []),
+    "outcome-early-crash")
+st_retry = env.cage.record_outcome("outcome-early-crash")
+check("F4rrrrr outcome interrupted between the intent write and "
+      "the claims commit: nothing is applied, the intent stays "
+      "pending, and the next evaluation recovers it FIRST — the "
+      "release lands exactly once and the follow-up evaluation "
+      "then proceeds on its merits",
+      r1["allowed"] and raised and nothing_applied
+      and r2["allowed"] and env.signer.calls == 2
+      and not env.cage.outcome_journal_path.exists()
+      and state_done["failure_streak"] == 1
+      and A._valid_release_record(done_claim["reserve_released_by"])
+      and set(done_claim["reserve_released_by"]) == {
+          "kind", "outcome_id", "result", "claim_id", "tx_sha256"}
+      and done_receipt is not None
+      and set(done_receipt) == {
+          "outcome_id", "claim_id", "tx_sha256", "result"}
+      and st_retry["failure_streak"] == 1)
+
+# ---------- F4rrrrr: an unreceipted release releases nothing ----------
+env = Env()
+view = bal_ev(balance_xah="13.25", reserve_xah="2")
+prop, path = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view))
+digest1 = r1["tx_sha256"]
+doc = json.loads(env.cage.claims_path.read_text())
+doc["claims"][digest1]["reserve_released_by"] = {
+    "kind": "outcome", "outcome_id": "ghost-outcome",
+    "result": "validated_failure", "claim_id": r1["claim_id"],
+    "tx_sha256": digest1}
+env.cage.claims_path.write_text(json.dumps(doc))
+claim1 = doc["claims"][digest1]
+balance_rec = env.reader.balances[(ACCT, view["ledger_index"])]
+floor_view = {"balance": Decimal(balance_rec["balance_xah"]),
+              "reserve": Decimal(balance_rec["reserve_xah"]),
+              "ledger_index": balance_rec["ledger_index"]}
+direct_unreceipted = env.cage._reserve_released(
+    claim1, digest1, floor_view, doc.get("processed_outcomes"))
+prop2, path2 = env.propose(
+    pay_tx(Sequence=2, Amount=C.xah_to_drops(Decimal("0.1"))))
+r2 = env.cage.evaluate(prop2, path2,
+                       pay_ctx(prop=prop2, balance_evidence=view))
+doc = json.loads(env.cage.claims_path.read_text())
+doc.setdefault("processed_outcomes", []).append({
+    "outcome_id": "ghost-outcome", "claim_id": r1["claim_id"],
+    "tx_sha256": digest1, "result": "validated_failure"})
+env.cage.claims_path.write_text(json.dumps(doc))
+direct_receipted = env.cage._reserve_released(
+    doc["claims"][digest1], digest1, floor_view,
+    doc.get("processed_outcomes"))
+r3 = env.cage.evaluate(prop2, path2,
+                       pay_ctx(prop=prop2, balance_evidence=view))
+check("F4rrrrr a well-formed release record with NO matching "
+      "processed-outcome receipt releases nothing (floor check "
+      "and evaluation both hold the commitment); adding the "
+      "matching receipt makes the same record release",
+      r1["allowed"] and direct_unreceipted is False
+      and not r2["allowed"] and direct_receipted is True
+      and r3["allowed"] and env.signer.calls == 2)
+
+# ---------- F4rrrrr: a release carried onto another claim -------------
+env = Env()
+view = bal_ev(balance_xah="13.25", reserve_xah="2")
+prop, path = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view))
+digest1 = r1["tx_sha256"]
+doc = json.loads(env.cage.claims_path.read_text())
+doc["claims"][digest1]["reserve_released_by"] = {
+    "kind": "outcome", "outcome_id": "outcome-x",
+    "result": "validated_failure", "claim_id": "claim-OTHER",
+    "tx_sha256": digest1}
+env.cage.claims_path.write_text(json.dumps(doc))
+prop2, path2 = env.propose(
+    pay_tx(Sequence=2, Amount=C.xah_to_drops(Decimal("0.1"))))
+r_wrong_claim = env.cage.evaluate(
+    prop2, path2, pay_ctx(prop=prop2, balance_evidence=view))
+doc = json.loads(env.cage.claims_path.read_text())
+doc["claims"][digest1]["reserve_released_by"] = {
+    "kind": "outcome", "outcome_id": "outcome-x",
+    "result": "validated_failure", "claim_id": r1["claim_id"],
+    "tx_sha256": "0" * 64}
+env.cage.claims_path.write_text(json.dumps(doc))
+r_wrong_digest = env.cage.evaluate(
+    prop2, path2, pay_ctx(prop=prop2, balance_evidence=view))
+check("F4rrrrr a release record bound to ANOTHER claim (wrong "
+      "claim_id, then wrong digest) is a state problem — the "
+      "load refuses and nothing is released",
+      r1["allowed"] and not r_wrong_claim["allowed"]
+      and not r_wrong_digest["allowed"]
+      and env.signer.calls == 1
+      and any("bound to a different claim" in d
+              for d in r_wrong_claim["denials"])
+      and any("bound to a different claim" in d
+              for d in r_wrong_digest["denials"]))
 
 failed = [n for n, ok in PASS if not ok]
 print(f"\n{len(PASS) - len(failed)}/{len(PASS)} cage tests passed")

@@ -207,6 +207,40 @@ were closed and are not reopened):
   a malformed record is a state problem (load refuses), never
   release evidence, and the floor re-checks it strictly.
 
+Fix-round-6 design points (SOL REVISE on a3dbe08; F4 is the only
+open finding — F1, F2, F3, F5, F6, F7 were closed and are not
+reopened):
+- F4 outcome ordering: record_outcome is now a RECOVERABLE
+  OUTCOME TRANSACTION. Before either commit it durably writes an
+  outcome intent (outcome_journal.json) carrying the full
+  verified outcome snapshot — outcome_id, claim_id, tx digest,
+  terminal result, success flag, the release decision, and the
+  ABSOLUTE post-outcome values streak_after / kill_after /
+  kill_reason_after, so replay is idempotent. It then applies the
+  claims-document write (release + receipt) and the state write
+  (streak/kill + the outcome id recorded in the state's
+  applied_outcomes set), and clears the intent. RECOVERY BEFORE
+  AUTHORIZATION: at cage load and as the first step of every
+  evaluation (under the lock, before any check that can
+  authorize), a pending intent is completed from its snapshot —
+  whichever writes are not yet reflected are applied, the intent
+  is cleared, and the outcome is applied EXACTLY ONCE (re-running
+  recovery is a no-op). Evaluation never proceeds past that step
+  with a pending unrecovered outcome: a third validated failure
+  interrupted between the two commits can no longer leave the
+  next evaluation seeing two failures with released headroom.
+- F4 stored proof binding: the persisted release record now
+  carries claim_id and tx_sha256 (written from the claim it
+  belongs to), and processed_outcomes entries are RECEIPT
+  RECORDS — outcome_id + claim_id + tx_sha256 + result — not bare
+  ids. A release counts ONLY when (a) the record validates field
+  by field, (b) its claim_id equals the containing claim's id and
+  its tx_sha256 equals the claim's digest (the claims loader
+  refuses a mismatch as a state problem), and (c) a receipt
+  exists for its outcome_id whose claim_id + digest + result
+  match the same claim (enforced in the floor). An unreceipted
+  release, or one carried onto another claim, releases nothing.
+
 This module contains NO real signing code, NO key material handling,
 NO network access, and NO submission path. The only signer shipped
 here is StubSigner, a test double that counts calls and returns a
@@ -523,19 +557,87 @@ def _freeze(obj):
     return obj
 
 
+def _is_digest(value):
+    """A transaction digest: a 64-char hex string."""
+    return isinstance(value, str) and len(value) == 64 and \
+        all(c in "0123456789abcdefABCDEF" for c in value)
+
+
 def _valid_release_record(rec):
     """Field-by-field validation of a persisted reserve-release
-    record (F4, fix round 5): exactly the shape record_outcome
-    writes — kind 'outcome', a non-empty outcome_id string, and a
-    terminal no-offer result from the allowed set. Anything else
-    is NOT release evidence: the claims loader refuses it as a
-    state problem and the floor treats it as not released."""
+    record (F4, fix rounds 5-6): exactly the shape record_outcome
+    writes — kind 'outcome', a non-empty outcome_id string, a
+    terminal no-offer result from the allowed set, AND (fix round
+    6) the claim binding the round-5 record lacked: claim_id (a
+    non-empty string) and tx_sha256 (a 64-hex digest), written
+    from the claim the release belongs to. Anything else is NOT
+    release evidence: the claims loader refuses it as a state
+    problem and the floor treats it as not released. Shape alone
+    is still not sufficient — the loader also requires the
+    binding to agree with the containing claim, and the floor
+    requires a matching processed-outcome receipt."""
     return isinstance(rec, dict) \
         and rec.get("kind") == "outcome" \
         and isinstance(rec.get("outcome_id"), str) \
         and bool(rec.get("outcome_id")) \
         and rec.get("result") in ("validated_failure", "cancelled",
-                                  "rejected")
+                                  "rejected") \
+        and isinstance(rec.get("claim_id"), str) \
+        and bool(rec.get("claim_id")) \
+        and _is_digest(rec.get("tx_sha256"))
+
+
+def _valid_receipt_record(rec):
+    """Field-by-field validation of a processed-outcome RECEIPT
+    record (F4, fix round 6): outcome_id (non-empty string),
+    claim_id (non-empty string or None for an unbound outcome),
+    tx_sha256 (64-hex digest or None), and result (one of the
+    outcome result strings). Receipts are records, not bare ids,
+    so a release can be matched to the exact claim + outcome that
+    produced it."""
+    if not isinstance(rec, dict):
+        return False
+    if not isinstance(rec.get("outcome_id"), str) or \
+            not rec.get("outcome_id"):
+        return False
+    cid = rec.get("claim_id")
+    if cid is not None and (not isinstance(cid, str) or not cid):
+        return False
+    dig = rec.get("tx_sha256")
+    if dig is not None and not _is_digest(dig):
+        return False
+    if rec.get("result") not in (
+            "success", "failure", "validated_failure", "cancelled",
+            "rejected"):
+        return False
+    return True
+
+
+def _receipt_records(raw):
+    """Normalize a processed_outcomes list to receipt RECORDS
+    (F4, fix round 6). Legacy bare-id strings (written by fix
+    round 5) normalize to a receipt carrying only the outcome_id
+    — such a receipt can never satisfy the floor's claim/digest
+    match, so a legacy release without a bound receipt releases
+    nothing (fail closed). Non-list input yields []."""
+    out = []
+    if not isinstance(raw, list):
+        return out
+    for entry in raw:
+        if isinstance(entry, str):
+            out.append({"outcome_id": entry, "claim_id": None,
+                        "tx_sha256": None, "result": None})
+        elif isinstance(entry, dict):
+            out.append(entry)
+    return out
+
+
+def _find_receipt(receipts, outcome_id):
+    """The receipt record for an outcome id, or None."""
+    for rec in _receipt_records(receipts):
+        if rec.get("outcome_id") == outcome_id:
+            return rec
+    return None
 
 
 def _exact_fraction(amount):
@@ -625,6 +727,8 @@ class Cage:
         self.claims_path = self.data_dir / "claims.json"
         self.init_path = self.data_dir / "cage_init.json"
         self.journal_path = self.data_dir / "claim_journal.json"
+        self.outcome_journal_path = self.data_dir / \
+            "outcome_journal.json"
         self.lock_path = self.data_dir / "cage.lock"
         self.audit_path = self.data_dir / "cage_audit.log"
         self.tracker = C.SpentTracker(
@@ -657,6 +761,19 @@ class Cage:
                     self.slot_errors[slot] = (
                         f"rule slot {slot} activation value {on!r} is "
                         f"not a boolean — slot denied")
+        # F4 (fix round 6): RECOVERY BEFORE AUTHORIZATION, at
+        # load — a pending outcome intent (an outcome transaction
+        # interrupted between its commits) is completed from its
+        # snapshot before this instance can authorize anything.
+        # A failure here is NOT swallowed into a usable cage:
+        # evaluation re-attempts the same recovery as its first
+        # step and blocks while it cannot complete.
+        try:
+            if self._outcome_intent_pending() is not None:
+                with self._locked():
+                    self._recover_outcome_locked()
+        except Exception:
+            pass
 
     # ---------- F2 (fix round 5): close fencing + work drain ----------
 
@@ -1162,7 +1279,7 @@ class Cage:
                 d / "cage_state.json",
                 {"schema_version": SCHEMA_VERSION, "failure_streak": 0,
                  "killed": False, "kill_reason": None, "outcomes": [],
-                 "consumed_triggers": []})
+                 "applied_outcomes": [], "consumed_triggers": []})
             marker = {"schema_version": SCHEMA_VERSION,
                       "bot_account": bot_account, "network": network,
                       "initialized_at": int(time.time())}
@@ -1225,6 +1342,12 @@ class Cage:
         if not isinstance(outcomes, list) or \
                 not all(isinstance(o, str) for o in outcomes):
             return None, "cage state outcomes is malformed — refusing"
+        applied = st.get("applied_outcomes")
+        if applied is not None and (
+                not isinstance(applied, list)
+                or not all(isinstance(o, str) for o in applied)):
+            return None, "cage state applied_outcomes is malformed " \
+                         "— refusing"
         consumed = st.get("consumed_triggers")
         if consumed is not None and (
                 not isinstance(consumed, list)
@@ -1263,7 +1386,9 @@ class Cage:
         processed = doc.get("processed_outcomes")
         if processed is not None and (
                 not isinstance(processed, list)
-                or not all(isinstance(o, str) for o in processed)):
+                or not all(isinstance(o, str)
+                           or _valid_receipt_record(o)
+                           for o in processed)):
             return None, "claims file processed_outcomes is " \
                          "malformed — refusing"
         for digest, claim in doc["claims"].items():
@@ -1333,6 +1458,19 @@ class Cage:
                         claim.get("reserve_released_by")):
                 return None, "claims file claim has a malformed " \
                              "reserve release record — refusing"
+            # F4 (fix round 6): the release record's binding must
+            # AGREE with the claim that carries it — its claim_id
+            # must equal the containing claim's id and its
+            # tx_sha256 must equal the claim's digest key. A
+            # release carried onto another claim is a state
+            # problem (this load refuses), never release evidence.
+            rel = claim.get("reserve_released_by")
+            if rel is not None and (
+                    rel.get("claim_id") != claim.get("claim_id")
+                    or rel.get("tx_sha256") != digest):
+                return None, "claims file claim has a reserve " \
+                             "release record bound to a different " \
+                             "claim — refusing"
         return doc, None
 
     def _load_claims(self):
@@ -1348,9 +1486,12 @@ class Cage:
         one-shot trigger consumption are one durable write.
         processed_outcomes lives here too (F4, fix round 5): a
         claim's reserve release and the receipt marking its
-        outcome processed are one durable write. When a list is
-        None, the on-disk list is preserved (callers hold the
-        cage lock, so the read-modify-write is safe)."""
+        outcome processed are one durable write. Fix round 6:
+        processed entries are receipt RECORDS (see
+        _valid_receipt_record); preserved entries are normalized
+        to records on every write. When a list is None, the
+        on-disk list is preserved (callers hold the cage lock, so
+        the read-modify-write is safe)."""
         if consumed is None or processed is None:
             doc, err = self._load_claims_doc()
             if consumed is None:
@@ -1362,7 +1503,8 @@ class Cage:
                 processed = []
                 if not err and isinstance(
                         doc.get("processed_outcomes"), list):
-                    processed = list(doc["processed_outcomes"])
+                    processed = _receipt_records(
+                        doc["processed_outcomes"])
         self._atomic_write_json(
             self.claims_path,
             {"schema_version": SCHEMA_VERSION, "claims": claims,
@@ -1517,6 +1659,162 @@ class Cage:
             return False, err
         return bool(st.get("killed")), None
 
+    # ---------- outcome journal (F4, fix round 6) ----------
+
+    def _outcome_intent_pending(self):
+        """A leftover outcome intent means an outcome transaction
+        was interrupted between its commits. Returns the intent
+        dict or None. Malformed intent content also blocks (fail
+        closed), mirroring the claim journal."""
+        try:
+            raw = self.outcome_journal_path.read_text()
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            return {"status": "intent", "error": f"unreadable: {e}"}
+        try:
+            doc = json.loads(raw)
+        except json.JSONDecodeError as e:
+            return {"status": "intent", "error": f"corrupt: {e}"}
+        if isinstance(doc, dict) and doc.get("status") == "intent":
+            return doc
+        return {"status": "intent", "error": "malformed outcome "
+                                             "journal"}
+
+    def _outcome_journal_write(self, intent):
+        self._atomic_write_json(self.outcome_journal_path, intent)
+
+    def _outcome_journal_clear(self):
+        try:
+            self.outcome_journal_path.unlink()
+        except FileNotFoundError:
+            pass
+        self._fsync_dir(self.data_dir)
+
+    @staticmethod
+    def _valid_outcome_intent(intent):
+        """Field-by-field validation of an outcome intent (F4,
+        fix round 6): the full verified outcome snapshot —
+        outcome_id, claim_id + tx_sha256 (both None for an
+        unbound outcome), terminal result string, success flag,
+        release decision, and the ABSOLUTE post-outcome values
+        streak_after (non-negative int), kill_after (bool), and
+        kill_reason_after (string or None). Absolute values make
+        replay idempotent."""
+        if not isinstance(intent, dict) or \
+                intent.get("status") != "intent" or \
+                intent.get("kind") != "outcome":
+            return False
+        if not isinstance(intent.get("outcome_id"), str) or \
+                not intent.get("outcome_id"):
+            return False
+        cid = intent.get("claim_id")
+        if cid is not None and (not isinstance(cid, str) or not cid):
+            return False
+        dig = intent.get("tx_sha256")
+        if dig is not None and not _is_digest(dig):
+            return False
+        if (cid is None) != (dig is None):
+            return False
+        if intent.get("result") not in (
+                "success", "failure", "validated_failure",
+                "cancelled", "rejected"):
+            return False
+        if not _is_bool(intent.get("success")) or \
+                not _is_bool(intent.get("release")) or \
+                not _is_bool(intent.get("kill_after")):
+            return False
+        if not _is_int(intent.get("streak_after")) or \
+                intent["streak_after"] < 0:
+            return False
+        reason = intent.get("kill_reason_after")
+        if reason is not None and not isinstance(reason, str):
+            return False
+        return True
+
+    def _apply_outcome_intent_locked(self, intent):
+        """Apply ONE outcome intent (caller holds the cage lock):
+        whichever of the claims-document write (release +
+        receipt) and the state write (streak/kill + applied set)
+        is not yet reflected is applied from the snapshot, then
+        the intent is cleared. Returns ("applied", state) or
+        ("blocked", None). Idempotent: when both writes are
+        already reflected, only the clear happens — the outcome
+        is applied EXACTLY ONCE."""
+        if not self._valid_outcome_intent(intent):
+            return "blocked", None
+        oid = intent["outcome_id"]
+        # --- claims side (bound outcomes only) ---
+        if intent["claim_id"] is not None:
+            doc, err = self._load_claims_doc()
+            if err:
+                return "blocked", None
+            claim = doc["claims"].get(intent["tx_sha256"])
+            if claim is None or \
+                    claim.get("claim_id") != intent["claim_id"]:
+                return "blocked", None
+            receipts = _receipt_records(doc.get("processed_outcomes"))
+            if _find_receipt(receipts, oid) is None:
+                if intent["release"] and \
+                        not _valid_release_record(
+                            claim.get("reserve_released_by")):
+                    claim["reserve_released_by"] = {
+                        "kind": "outcome", "outcome_id": oid,
+                        "result": intent["result"],
+                        "claim_id": intent["claim_id"],
+                        "tx_sha256": intent["tx_sha256"]}
+                receipts.append({
+                    "outcome_id": oid,
+                    "claim_id": intent["claim_id"],
+                    "tx_sha256": intent["tx_sha256"],
+                    "result": intent["result"]})
+                cur = doc.get("consumed_triggers")
+                self._save_claims(
+                    doc["claims"],
+                    consumed=list(cur) if isinstance(cur, list)
+                    else [],
+                    processed=receipts)
+        # --- state side ---
+        st, err = self._load_cage_state()
+        if err:
+            return "blocked", None
+        applied = set(st.get("outcomes") or [])
+        applied.update(st.get("applied_outcomes") or [])
+        if oid not in applied:
+            st["failure_streak"] = intent["streak_after"]
+            st["killed"] = intent["kill_after"]
+            st["kill_reason"] = intent["kill_reason_after"]
+            st["outcomes"].append(oid)
+            cur_applied = st.get("applied_outcomes")
+            cur_applied = list(cur_applied) \
+                if isinstance(cur_applied, list) else []
+            cur_applied.append(oid)
+            st["applied_outcomes"] = cur_applied
+            self._atomic_write_json(self.state_path, st)
+        if st.get("killed") and not intent["success"]:
+            try:
+                self._durable_marker_write(
+                    self.kill_path,
+                    {"reason": st.get("kill_reason"),
+                     "ts": int(time.time())})
+            except OSError:
+                pass
+        self._outcome_journal_clear()
+        return "applied", st
+
+    def _recover_outcome_locked(self):
+        """Complete a pending outcome intent, if any (caller
+        holds the cage lock). Returns "none", "recovered", or
+        "blocked". This is the recovery-before-authorization
+        step (F4, fix round 6): it runs at cage load and as the
+        first step of every evaluation, before any check that
+        can authorize."""
+        intent = self._outcome_intent_pending()
+        if intent is None:
+            return "none"
+        status, _st = self._apply_outcome_intent_locked(intent)
+        return "recovered" if status == "applied" else "blocked"
+
     def record_outcome(self, outcome_id):
         """Record a validated outcome (public entry point, F2 fix
         round 5 work-gated: a closing/closed instance refuses)."""
@@ -1546,17 +1844,25 @@ class Cage:
         responses). For a claim-bound outcome, the reserve
         release and the processed-outcome receipt are ONE atomic
         write: the release is persisted on the claim and the
-        outcome id is appended to the claims document's
+        outcome receipt is appended to the claims document's
         processed_outcomes in a single claims-document
-        transaction, BEFORE the streak/state update. No ordering
-        marks the outcome processed without its release
-        persisted; if the claims write fails, nothing is
-        recorded and a retry redoes the whole outcome; if the
-        state write fails after it, a retry sees the receipt,
-        skips the release, and applies the streak exactly once.
-        Returns the resulting cage state; raises ValueError when
-        the outcome is unverifiable, its claim binding mismatches,
-        or state is unusable."""
+        transaction, BEFORE the streak/state update.
+
+        Fix round 6: that two-commit sequence is now a
+        RECOVERABLE OUTCOME TRANSACTION. The release record
+        carries claim_id + tx_sha256, and receipts are records
+        (outcome_id + claim_id + tx_sha256 + result), not bare
+        ids. Before either commit, an outcome intent carrying
+        the full snapshot (including the ABSOLUTE post-outcome
+        streak/kill values) is durably written; the two commits
+        are then applied through the same code path recovery
+        uses, and the intent is cleared. A stop anywhere leaves
+        a pending intent that recovery completes BEFORE any
+        later evaluation can authorize — the release can no
+        longer be visible with the kill switch not yet in
+        effect. Returns the resulting cage state; raises
+        ValueError when the outcome is unverifiable, its claim
+        binding mismatches, or state is unusable."""
         if not isinstance(outcome_id, str) or not outcome_id:
             raise ValueError("record_outcome requires an outcome_id "
                              "(tx identity) — refusing")
@@ -1572,12 +1878,21 @@ class Cage:
         bound = isinstance(record, dict) and (
             "claim_id" in record or "tx_sha256" in record)
         with self._locked():
+            # F4 (fix round 6): complete any interrupted outcome
+            # transaction BEFORE this one proceeds — the same
+            # recovery-before-authorization rule evaluation
+            # follows.
+            if self._recover_outcome_locked() == "blocked":
+                raise ValueError(
+                    "a pending outcome transaction cannot be "
+                    "recovered — refusing (F4)")
             st, err = self._load_cage_state()
             if err:
                 raise ValueError(err)
             claims_doc = None
             claim = None
-            processed = []
+            receipts = []
+            cid = dig = None
             if bound:
                 # F4: the binding is verified against the claims
                 # store BEFORE anything is recorded; a mismatch
@@ -1594,61 +1909,72 @@ class Cage:
                     raise ValueError(
                         "outcome claim binding does not match a "
                         "cage claim — refusing (F4)")
-                raw = claims_doc.get("processed_outcomes")
-                processed = list(raw) if isinstance(raw, list) \
-                    else []
-            counted = outcome_id in st["outcomes"]
-            receipted = outcome_id in processed
+                receipts = _receipt_records(
+                    claims_doc.get("processed_outcomes"))
+            applied = set(st.get("outcomes") or [])
+            applied.update(st.get("applied_outcomes") or [])
+            counted = outcome_id in applied
+            receipted = _find_receipt(receipts, outcome_id) \
+                is not None
             if counted and (not bound or receipted):
                 return dict(st)  # duplicate outcome: counted once (F3)
-            if bound and not receipted:
-                # A terminal result that cannot create the offer
-                # (validated_failure / cancelled / rejected)
-                # releases THAT claim's reserve commitment. A
-                # success never releases via this path (a created
-                # offer is released by offer evidence). The
-                # release and the processed receipt are the SAME
-                # claims-document write.
-                result = record.get("result")
-                result = result.lower() if isinstance(result, str) \
-                    else ""
-                if result in ("validated_failure", "cancelled",
-                              "rejected") and \
-                        _dec(claim["offer_reserve_increase"]) > 0 \
-                        and not _valid_release_record(
-                            claim.get("reserve_released_by")):
-                    claim["reserve_released_by"] = {
-                        "kind": "outcome", "outcome_id": outcome_id,
-                        "result": result}
-                processed.append(outcome_id)
-                cur = claims_doc.get("consumed_triggers")
-                self._save_claims(
-                    claims_doc["claims"],
-                    consumed=list(cur) if isinstance(cur, list)
-                    else [],
-                    processed=processed)
-            if not counted:
-                st["outcomes"].append(outcome_id)
-                if success:
-                    st["failure_streak"] = 0
-                else:
-                    st["failure_streak"] = \
-                        int(st["failure_streak"]) + 1
-                    trip = int(self.config["auto_trip_failure_streak"])
-                    if st["failure_streak"] >= trip:
-                        st["killed"] = True
-                        st["kill_reason"] = (
-                            f"validated-failure streak "
-                            f"{st['failure_streak']} >= {trip}")
-                self._atomic_write_json(self.state_path, st)
-            if st.get("killed") and not success:
-                try:
-                    self._durable_marker_write(
-                        self.kill_path,
-                        {"reason": st.get("kill_reason"),
-                         "ts": int(time.time())})
-                except OSError:
-                    pass
+            # --- build the outcome intent (F4, fix round 6) ---
+            # A terminal result that cannot create the offer
+            # (validated_failure / cancelled / rejected) releases
+            # THAT claim's reserve commitment. A success never
+            # releases via this path (a created offer is released
+            # by offer evidence).
+            result = record.get("result") \
+                if isinstance(record, dict) else None
+            result = result.lower() if isinstance(result, str) \
+                else ""
+            if result not in ("validated_failure", "cancelled",
+                              "rejected", "success", "failure"):
+                result = "success" if success else "failure"
+            release = bool(
+                bound and not receipted
+                and result in ("validated_failure", "cancelled",
+                               "rejected")
+                and _dec(claim["offer_reserve_increase"]) > 0
+                and not _valid_release_record(
+                    claim.get("reserve_released_by")))
+            if counted:
+                # State side already applied (a retry after the
+                # claims commit was interrupted): replay must not
+                # move the streak or kill flag again.
+                streak_after = int(st["failure_streak"])
+                kill_after = bool(st["killed"])
+                kill_reason_after = st.get("kill_reason")
+            elif success:
+                streak_after = 0
+                kill_after = bool(st["killed"])
+                kill_reason_after = st.get("kill_reason")
+            else:
+                streak_after = int(st["failure_streak"]) + 1
+                trip = int(self.config["auto_trip_failure_streak"])
+                kill_after = streak_after >= trip or \
+                    bool(st["killed"])
+                kill_reason_after = (
+                    f"validated-failure streak {streak_after} "
+                    f">= {trip}") if streak_after >= trip else \
+                    st.get("kill_reason")
+            intent = {
+                "status": "intent", "kind": "outcome",
+                "outcome_id": outcome_id,
+                "claim_id": cid if bound else None,
+                "tx_sha256": dig if bound else None,
+                "result": result, "success": bool(success),
+                "release": release,
+                "streak_after": streak_after,
+                "kill_after": kill_after,
+                "kill_reason_after": kill_reason_after}
+            self._outcome_journal_write(intent)
+            status, st = self._apply_outcome_intent_locked(intent)
+            if status != "applied":
+                raise ValueError(
+                    "outcome transaction could not be applied "
+                    "— the intent remains journaled for recovery "
+                    "(F4)")
         self._audit({"event": "outcome",
                      "outcome": "success" if success else "failure",
                      "outcome_id": outcome_id,
@@ -2119,6 +2445,25 @@ class Cage:
         if init_err:
             denials.append(init_err)
             return
+        # F4 (fix round 6): RECOVERY BEFORE AUTHORIZATION — a
+        # pending outcome intent (an outcome transaction
+        # interrupted between its claims and state commits) is
+        # completed from its snapshot as the FIRST step of the
+        # evaluation, under the lock, before any check that can
+        # authorize. The next evaluation can therefore never see
+        # a released reserve with the outcome's streak/kill
+        # effect not yet in force. A successful recovery does not
+        # itself deny: the recovered state (e.g. an engaged kill
+        # switch) is what the checks below act on.
+        if self._outcome_intent_pending() is not None:
+            with self._locked():
+                orecovery = self._recover_outcome_locked()
+            if orecovery == "blocked":
+                denials.append(
+                    "an interrupted outcome transaction cannot "
+                    "be recovered — blocked pending operator "
+                    "reconciliation (F4)")
+                return
         # F2 (fix round 3): a leftover claim journal is recovered
         # idempotently at this write boundary — adopted into an
         # unresolved claim (denied here, operator-reconcilable),
@@ -2340,10 +2685,18 @@ class Cage:
             entries = None
 
         # --- claims load + orphan-reservation cross-check (F2) ---
-        claims, cerr = self._load_claims()
+        # F4 (fix round 6): the claims DOCUMENT is loaded so the
+        # floor also sees the processed-outcome receipts a
+        # persisted release must match.
+        claims_doc_e, cerr = self._load_claims_doc()
+        claims = None
+        processed_receipts = None
         if cerr:
             denials.append(cerr)
-            claims = None
+        else:
+            claims = claims_doc_e["claims"]
+            processed_receipts = claims_doc_e.get(
+                "processed_outcomes")
         if entries is not None and claims is not None:
             claim_rids = {c["rid"] for c in claims.values()
                           if c["status"] != "released"}
@@ -2404,7 +2757,8 @@ class Cage:
         if balance_ev is not None and entries is not None \
                 and spends is not None and claims is not None:
             denials += self._floor_denials(
-                tx, spends, balance_ev, entries, claims)
+                tx, spends, balance_ev, entries, claims,
+                processed_receipts)
 
         # --- 12. duplicate / replay (pre-check; the authoritative
         # claim happens under the cage lock below, F2) ---
@@ -2426,6 +2780,16 @@ class Cage:
         claim_id = uuid.uuid4().hex
         rid = None
         with self._locked():
+            # F4 (fix round 6): an outcome intent that landed
+            # during this evaluation is completed here too,
+            # before any state is re-validated under the lock.
+            if self._outcome_intent_pending() is not None and \
+                    self._recover_outcome_locked() == "blocked":
+                denials.append(
+                    "an interrupted outcome transaction cannot "
+                    "be recovered — blocked pending operator "
+                    "reconciliation (F4)")
+                return
             # re-validate everything stateful under the lock
             state2, err2 = self._load_cage_state()
             if err2:
@@ -2442,10 +2806,11 @@ class Cage:
                         "a partial claim transaction is journaled and "
                         f"recovery is {recovery} — blocked (F2)")
                     return
-            claims, cerr = self._load_claims()
+            claims_doc_l, cerr = self._load_claims_doc()
             if cerr:
                 denials.append(cerr)
                 return
+            claims = claims_doc_l["claims"]
             existing = claims.get(digest)
             if existing and existing["status"] in (
                     "claimed", "active", "unresolved", "completed"):
@@ -2459,8 +2824,9 @@ class Cage:
                 return
             # floor re-check inside the lock, with cumulative
             # pending offer reserves (F4)
-            denials += self._floor_denials(tx, spends, balance_ev,
-                                           entries2, claims)
+            denials += self._floor_denials(
+                tx, spends, balance_ev, entries2, claims,
+                claims_doc_l.get("processed_outcomes"))
             if denials:
                 return
             # F1 (fix round 4): one-shot consumption is RE-CHECKED
@@ -3131,7 +3497,8 @@ class Cage:
                 f"— refusing (F5)")
         return denials
 
-    def _reserve_released(self, claim, digest, balance_ev):
+    def _reserve_released(self, claim, digest, balance_ev,
+                          processed=None):
         """Per-claim reserve release evidence (F4, fix round 4).
         Aggregate owner_count crediting is REMOVED: an owner-count
         increase alone releases NOTHING, and one claim's evidence
@@ -3158,9 +3525,26 @@ class Cage:
         expected_offer_sequence (any nonnegative sequence no
         longer passes), its ledger index must be POSITIVE and no
         later than the balance view's, and its network must be
-        the configured testnet network."""
-        if _valid_release_record(claim.get("reserve_released_by")):
-            return True
+        the configured testnet network.
+
+        Fix round 6: path (i) additionally requires the release
+        record's binding to AGREE with this claim (claim_id equal
+        to the claim's id, tx_sha256 equal to its digest) AND a
+        processed-outcome RECEIPT for its outcome_id whose
+        claim_id + digest + result match the same claim. A
+        well-formed release with no matching receipt, or one
+        carried onto another claim, releases NOTHING here (the
+        claims loader also refuses the carried-over case)."""
+        rel = claim.get("reserve_released_by")
+        if _valid_release_record(rel) and \
+                rel.get("claim_id") == claim.get("claim_id") and \
+                rel.get("tx_sha256") == digest:
+            receipt = _find_receipt(processed, rel.get("outcome_id"))
+            if receipt is not None and \
+                    receipt.get("claim_id") == claim.get("claim_id") \
+                    and receipt.get("tx_sha256") == digest \
+                    and receipt.get("result") == rel.get("result"):
+                return True
         claim_id = claim.get("claim_id")
         if not isinstance(claim_id, str) or not claim_id:
             return False
@@ -3188,7 +3572,8 @@ class Cage:
 
     # ---------- balance floor (check 11, F4) ----------
 
-    def _floor_denials(self, tx, spends, balance_ev, entries, claims):
+    def _floor_denials(self, tx, spends, balance_ev, entries, claims,
+                       processed=None):
         """Balance floor for EVERY tx (F4): the fee counts, pending
         spend commitments count, and the owner-reserve increases of
         ALL outstanding claims (this tx's own included) count until
@@ -3210,7 +3595,8 @@ class Cage:
                 inc = _dec(claim["offer_reserve_increase"])
                 if inc == 0:
                     continue
-                if self._reserve_released(claim, digest, balance_ev):
+                if self._reserve_released(claim, digest, balance_ev,
+                                          processed):
                     continue
                 prior_reserves += inc
         own_inc = OFFER_OBJECT_RESERVE_XAH if \
