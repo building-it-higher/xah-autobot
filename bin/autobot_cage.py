@@ -157,6 +157,56 @@ closed and are not reopened):
   account + offer sequence) at a ledger index the current
   balance view has reached.
 
+Fix-round-5 design points (SOL REVISE on 51ec768; F3, F5, F6, F7
+were closed and are not reopened):
+- F1: the proposal CONTEXT is snapshotted (deep copy, frozen) at
+  the start of evaluation, exactly like the transaction: every
+  reference is read from the snapshot only, and NO evaluation
+  code path reads the caller's original context object after the
+  snapshot. The trigger record and quote record VALIDATED during
+  resolution are carried through the claim in local state — the
+  claim consumes the trigger id FROM THE VALIDATED RECORD, and
+  the OfferCreate price check prices against THE QUOTE RECORD
+  ALREADY VALIDATED (for a recurring trigger, the very record
+  its bound observation resolved to), never a reference re-read
+  from caller context.
+- F2: close() FENCES the instance. A closing/closed state plus an
+  in-flight work counter (guarded by a condition) make every
+  public work entry point (evaluate, record_outcome,
+  reconcile_claim, reconcile_journal) refuse new work once close
+  begins; close() sets closing, DRAINS in-flight work to zero,
+  and only then releases the ownership flock. (engage_kill is
+  deliberately NOT work-gated: the emergency stop must remain
+  available on a closing instance, and evaluation paths call it
+  internally.) reconcile_claim now REQUIRES a caller-supplied
+  expected_status that must EQUAL the claim's current status
+  exactly — set-membership acceptance is removed. Journal
+  recovery matches claims BY THE INTENT'S CLAIM_ID (claim ids
+  are intent-born: the journal intent carries the claim id it
+  will become): an earlier claim for the same digest with a
+  DIFFERENT claim id (a released prior attempt) is not the
+  current intent's claim — recovery ignores it and proceeds on
+  the intent's own reservation evidence; a different-id claim in
+  a live status still blocks (fail closed).
+- F4: the approved offer identity is persisted on the claim at
+  claim time (expected_offer_sequence, from the snapshot tx's
+  Sequence). Offer evidence releases a commitment ONLY when the
+  trusted record matches claim id + digest + bot account + the
+  EXACT stored sequence, at a positive ledger index no later
+  than the balance view's, on the configured testnet network.
+  record_outcome reads the outcome verifier EXACTLY ONCE and
+  uses that single snapshot for the binding check, the release
+  decision, and the streak/kill verdict. The reserve release and
+  the processed-outcome receipt are ONE atomic write: processed
+  outcome ids live in the SAME claims document as the release
+  record, written in a single claims-document transaction BEFORE
+  the streak/state update — no ordering marks an outcome
+  processed without its release persisted, and a retry after a
+  failed second write applies the release exactly once. The
+  persisted release record is validated FIELD BY FIELD on load;
+  a malformed record is a state problem (load refuses), never
+  release evidence, and the floor re-checks it strictly.
+
 This module contains NO real signing code, NO key material handling,
 NO network access, and NO submission path. The only signer shipped
 here is StubSigner, a test double that counts calls and returns a
@@ -175,6 +225,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 import uuid
 from decimal import Decimal, InvalidOperation, localcontext
@@ -472,6 +523,21 @@ def _freeze(obj):
     return obj
 
 
+def _valid_release_record(rec):
+    """Field-by-field validation of a persisted reserve-release
+    record (F4, fix round 5): exactly the shape record_outcome
+    writes — kind 'outcome', a non-empty outcome_id string, and a
+    terminal no-offer result from the allowed set. Anything else
+    is NOT release evidence: the claims loader refuses it as a
+    state problem and the floor treats it as not released."""
+    return isinstance(rec, dict) \
+        and rec.get("kind") == "outcome" \
+        and isinstance(rec.get("outcome_id"), str) \
+        and bool(rec.get("outcome_id")) \
+        and rec.get("result") in ("validated_failure", "cancelled",
+                                  "rejected")
+
+
 def _exact_fraction(amount):
     """Exact Fraction for a tx amount in its own units (native drops
     converted to XAH). No division rounding anywhere (F5)."""
@@ -527,6 +593,15 @@ class Cage:
         # F2: per-instance owner identity. Claims made by this
         # instance carry this token + pid.
         self._instance_token = uuid.uuid4().hex
+        # F2 (fix round 5): close() fencing. _closing/_closed plus
+        # an in-flight work counter guarded by a condition: once
+        # close begins, public work entry points refuse new work,
+        # and close() drains in-flight work to zero BEFORE it
+        # releases the ownership flock below.
+        self._closing = False
+        self._closed = False
+        self._inflight = 0
+        self._work_cond = threading.Condition()
         # F2 (fix round 4): DURABLE OWNERSHIP FENCE. This instance
         # holds an exclusive flock on owner-<token>.lock for its
         # whole lifetime (released by close() or by the OS on
@@ -583,10 +658,46 @@ class Cage:
                         f"rule slot {slot} activation value {on!r} is "
                         f"not a boolean — slot denied")
 
+    # ---------- F2 (fix round 5): close fencing + work drain ----------
+
+    def _enter_work(self):
+        """Register one unit of in-flight work. Returns False when
+        the instance is closing/closed — new work is refused — so
+        close() can drain in-flight work before releasing the
+        ownership fence."""
+        with self._work_cond:
+            if self._closing or self._closed:
+                return False
+            self._inflight += 1
+            return True
+
+    def _exit_work(self):
+        with self._work_cond:
+            self._inflight -= 1
+            self._work_cond.notify_all()
+
     def close(self):
-        """Release this instance's ownership fence (F2, fix round
-        4). Process death releases it via the OS even without
-        close(); close() is the deterministic in-process form."""
+        """Fence this instance and release its ownership fence
+        (F2). Fix round 5: close() first sets the closing state —
+        from that moment every public work entry point refuses
+        new work — then DRAINS: it waits until the in-flight work
+        counter reaches zero, and only then releases the
+        ownership flock. A closing instance therefore never
+        exposes an in-progress claim to another instance's
+        reconciliation during an unlocked interval, and a closed
+        instance can never evaluate or create claims under its
+        (now unlocked) token. Process death releases the flock
+        via the OS even without close(); close() is the
+        deterministic in-process form."""
+        cond = getattr(self, "_work_cond", None)
+        if cond is not None:
+            with cond:
+                if self._closed:
+                    return
+                self._closing = True
+                while self._inflight > 0:
+                    cond.wait()
+                self._closed = True
         fd = getattr(self, "_owner_fd", None)
         if fd is not None:
             self._owner_fd = None
@@ -703,14 +814,12 @@ class Cage:
             return None
         return None
 
-    def _verified_outcome(self, outcome_id):
-        """Resolve a validated outcome through the trusted outcome
-        verifier. Returns True (success), False (failure), or None
-        (unverifiable — caller-supplied verdicts are never read).
-        Dict verdicts (fix round 4) map their 'result': success ->
-        True; failure / validated_failure / cancelled / rejected
-        -> False."""
-        verdict = self._verified_outcome_record(outcome_id)
+    @staticmethod
+    def _outcome_from_record(verdict):
+        """Map ONE raw verifier record to True (success), False
+        (failure), or None (unverifiable). Dict verdicts (fix
+        round 4) map their 'result': success -> True; failure /
+        validated_failure / cancelled / rejected -> False."""
         if isinstance(verdict, bool):
             return verdict
         if isinstance(verdict, str) and verdict.lower() in (
@@ -726,6 +835,13 @@ class Cage:
                          "rejected"):
                     return False
         return None
+
+    def _verified_outcome(self, outcome_id):
+        """Resolve a validated outcome through the trusted outcome
+        verifier. Returns True (success), False (failure), or None
+        (unverifiable — caller-supplied verdicts are never read)."""
+        return self._outcome_from_record(
+            self._verified_outcome_record(outcome_id))
 
     # ---------- F6: one-time config / policy validation ----------
 
@@ -1041,7 +1157,7 @@ class Cage:
             cls._atomic_write_json(
                 d / "claims.json",
                 {"schema_version": SCHEMA_VERSION, "claims": {},
-                 "consumed_triggers": []})
+                 "consumed_triggers": [], "processed_outcomes": []})
             cls._atomic_write_json(
                 d / "cage_state.json",
                 {"schema_version": SCHEMA_VERSION, "failure_streak": 0,
@@ -1144,6 +1260,12 @@ class Cage:
                 or not all(isinstance(t, str) for t in consumed)):
             return None, "claims file consumed_triggers is " \
                          "malformed — refusing"
+        processed = doc.get("processed_outcomes")
+        if processed is not None and (
+                not isinstance(processed, list)
+                or not all(isinstance(o, str) for o in processed)):
+            return None, "claims file processed_outcomes is " \
+                         "malformed — refusing"
         for digest, claim in doc["claims"].items():
             if not (isinstance(digest, str) and len(digest) == 64):
                 return None, "claims file has a malformed digest key " \
@@ -1186,6 +1308,12 @@ class Cage:
             if oo is not None and (not _is_int(oo) or oo < 0):
                 return None, "claims file claim has a malformed " \
                              "offer object count — refusing"
+            # F4 (fix round 5): the approved offer identity
+            # persisted at claim time, validated when present.
+            eos = claim.get("expected_offer_sequence")
+            if eos is not None and (not _is_int(eos) or eos < 0):
+                return None, "claims file claim has a malformed " \
+                             "expected offer sequence — refusing"
             opid = claim.get("owner_pid")
             if opid is not None and not _is_int(opid):
                 return None, "claims file claim has a malformed " \
@@ -1196,9 +1324,13 @@ class Cage:
                         not isinstance(claim.get(opt), str):
                     return None, f"claims file claim has a malformed " \
                                  f"{opt} — refusing"
+            # F4 (fix round 5): the persisted release record is
+            # validated FIELD BY FIELD — a malformed record is a
+            # state problem (this load refuses), never release
+            # evidence the floor could act on.
             if claim.get("reserve_released_by") is not None and \
-                    not isinstance(claim.get("reserve_released_by"),
-                                   dict):
+                    not _valid_release_record(
+                        claim.get("reserve_released_by")):
                 return None, "claims file claim has a malformed " \
                              "reserve release record — refusing"
         return doc, None
@@ -1210,22 +1342,32 @@ class Cage:
             return None, err
         return doc["claims"], None
 
-    def _save_claims(self, claims, consumed=None):
+    def _save_claims(self, claims, consumed=None, processed=None):
         """Persist the claims document. consumed_triggers lives in
         the SAME document (F1, fix round 4): a claim and its
-        one-shot trigger consumption are one durable write. When
-        consumed is None, the on-disk list is preserved (callers
-        hold the cage lock, so the read-modify-write is safe)."""
-        if consumed is None:
+        one-shot trigger consumption are one durable write.
+        processed_outcomes lives here too (F4, fix round 5): a
+        claim's reserve release and the receipt marking its
+        outcome processed are one durable write. When a list is
+        None, the on-disk list is preserved (callers hold the
+        cage lock, so the read-modify-write is safe)."""
+        if consumed is None or processed is None:
             doc, err = self._load_claims_doc()
-            consumed = []
-            if not err and isinstance(doc.get("consumed_triggers"),
-                                      list):
-                consumed = list(doc["consumed_triggers"])
+            if consumed is None:
+                consumed = []
+                if not err and isinstance(
+                        doc.get("consumed_triggers"), list):
+                    consumed = list(doc["consumed_triggers"])
+            if processed is None:
+                processed = []
+                if not err and isinstance(
+                        doc.get("processed_outcomes"), list):
+                    processed = list(doc["processed_outcomes"])
         self._atomic_write_json(
             self.claims_path,
             {"schema_version": SCHEMA_VERSION, "claims": claims,
-             "consumed_triggers": list(consumed)})
+             "consumed_triggers": list(consumed),
+             "processed_outcomes": list(processed)})
 
     def _consumed_triggers(self):
         """Consumed one-shot trigger ids (F1, fix round 4): the
@@ -1376,6 +1518,17 @@ class Cage:
         return bool(st.get("killed")), None
 
     def record_outcome(self, outcome_id):
+        """Record a validated outcome (public entry point, F2 fix
+        round 5 work-gated: a closing/closed instance refuses)."""
+        if not self._enter_work():
+            raise ValueError("cage instance is closed — refusing "
+                             "new work (F2)")
+        try:
+            return self._record_outcome_inner(outcome_id)
+        finally:
+            self._exit_work()
+
+    def _record_outcome_inner(self, outcome_id):
         """Record a validated outcome. The verdict comes ONLY from
         the construction-time trusted outcome verifier (F3) — a
         caller-supplied verdict is never accepted. Serialized under
@@ -1384,14 +1537,31 @@ class Cage:
         sets killed in the SAME durable update. A dict verdict
         bound to a claim (claim_id + tx_sha256) with a terminal
         no-offer result also releases that claim's reserve
-        commitment (F4, fix round 4). Returns the resulting cage
-        state; raises ValueError when the outcome is unverifiable,
-        its claim binding mismatches, or state is unusable."""
+        commitment (F4).
+
+        Fix round 5: the verifier is read EXACTLY ONCE — the
+        single record snapshot drives the binding check, the
+        release decision, and the streak/kill verdict (the prior
+        code read it twice and could act on two different
+        responses). For a claim-bound outcome, the reserve
+        release and the processed-outcome receipt are ONE atomic
+        write: the release is persisted on the claim and the
+        outcome id is appended to the claims document's
+        processed_outcomes in a single claims-document
+        transaction, BEFORE the streak/state update. No ordering
+        marks the outcome processed without its release
+        persisted; if the claims write fails, nothing is
+        recorded and a retry redoes the whole outcome; if the
+        state write fails after it, a retry sees the receipt,
+        skips the release, and applies the streak exactly once.
+        Returns the resulting cage state; raises ValueError when
+        the outcome is unverifiable, its claim binding mismatches,
+        or state is unusable."""
         if not isinstance(outcome_id, str) or not outcome_id:
             raise ValueError("record_outcome requires an outcome_id "
                              "(tx identity) — refusing")
         record = self._verified_outcome_record(outcome_id)
-        success = self._verified_outcome(outcome_id)
+        success = self._outcome_from_record(record)
         if success is None:
             raise ValueError(
                 "outcome is not verifiable by the trusted outcome "
@@ -1399,62 +1569,78 @@ class Cage:
         err = self._check_initialized()
         if err:
             raise ValueError(err)
+        bound = isinstance(record, dict) and (
+            "claim_id" in record or "tx_sha256" in record)
         with self._locked():
             st, err = self._load_cage_state()
             if err:
                 raise ValueError(err)
-            if outcome_id in st["outcomes"]:
-                return dict(st)  # duplicate outcome: counted once (F3)
-            # F4 (fix round 4): a dict verdict may be BOUND to one
-            # claim (claim_id + tx_sha256). The binding is verified
-            # against the claims store BEFORE anything is recorded;
-            # a terminal result that cannot create the offer
-            # (validated_failure / cancelled / rejected) releases
-            # THAT claim's reserve commitment, recorded on the
-            # claim itself. A success never releases via this path
-            # (a created offer is released by offer evidence).
-            claims = None
-            claims_dirty = False
-            if isinstance(record, dict) and (
-                    "claim_id" in record or "tx_sha256" in record):
-                cid = record.get("claim_id")
-                dig = record.get("tx_sha256")
-                claims, cerr = self._load_claims()
+            claims_doc = None
+            claim = None
+            processed = []
+            if bound:
+                # F4: the binding is verified against the claims
+                # store BEFORE anything is recorded; a mismatch
+                # records nothing.
+                claims_doc, cerr = self._load_claims_doc()
                 if cerr:
                     raise ValueError(cerr)
-                claim = claims.get(dig) if isinstance(dig, str) \
-                    else None
+                cid = record.get("claim_id")
+                dig = record.get("tx_sha256")
+                claim = claims_doc["claims"].get(dig) \
+                    if isinstance(dig, str) else None
                 if claim is None or not isinstance(cid, str) or \
                         claim["claim_id"] != cid:
                     raise ValueError(
                         "outcome claim binding does not match a "
                         "cage claim — refusing (F4)")
+                raw = claims_doc.get("processed_outcomes")
+                processed = list(raw) if isinstance(raw, list) \
+                    else []
+            counted = outcome_id in st["outcomes"]
+            receipted = outcome_id in processed
+            if counted and (not bound or receipted):
+                return dict(st)  # duplicate outcome: counted once (F3)
+            if bound and not receipted:
+                # A terminal result that cannot create the offer
+                # (validated_failure / cancelled / rejected)
+                # releases THAT claim's reserve commitment. A
+                # success never releases via this path (a created
+                # offer is released by offer evidence). The
+                # release and the processed receipt are the SAME
+                # claims-document write.
                 result = record.get("result")
                 result = result.lower() if isinstance(result, str) \
                     else ""
                 if result in ("validated_failure", "cancelled",
                               "rejected") and \
-                        _dec(claim["offer_reserve_increase"]) > 0 and \
-                        not isinstance(
-                            claim.get("reserve_released_by"), dict):
+                        _dec(claim["offer_reserve_increase"]) > 0 \
+                        and not _valid_release_record(
+                            claim.get("reserve_released_by")):
                     claim["reserve_released_by"] = {
                         "kind": "outcome", "outcome_id": outcome_id,
                         "result": result}
-                    claims_dirty = True
-            st["outcomes"].append(outcome_id)
-            if success:
-                st["failure_streak"] = 0
-            else:
-                st["failure_streak"] = int(st["failure_streak"]) + 1
-                trip = int(self.config["auto_trip_failure_streak"])
-                if st["failure_streak"] >= trip:
-                    st["killed"] = True
-                    st["kill_reason"] = (
-                        f"validated-failure streak "
-                        f"{st['failure_streak']} >= {trip}")
-            self._atomic_write_json(self.state_path, st)
-            if claims_dirty:
-                self._save_claims(claims)
+                processed.append(outcome_id)
+                cur = claims_doc.get("consumed_triggers")
+                self._save_claims(
+                    claims_doc["claims"],
+                    consumed=list(cur) if isinstance(cur, list)
+                    else [],
+                    processed=processed)
+            if not counted:
+                st["outcomes"].append(outcome_id)
+                if success:
+                    st["failure_streak"] = 0
+                else:
+                    st["failure_streak"] = \
+                        int(st["failure_streak"]) + 1
+                    trip = int(self.config["auto_trip_failure_streak"])
+                    if st["failure_streak"] >= trip:
+                        st["killed"] = True
+                        st["kill_reason"] = (
+                            f"validated-failure streak "
+                            f"{st['failure_streak']} >= {trip}")
+                self._atomic_write_json(self.state_path, st)
             if st.get("killed") and not success:
                 try:
                     self._durable_marker_write(
@@ -1473,7 +1659,21 @@ class Cage:
     # ---------- reconciliation / journal recovery (F2) ----------
 
     def reconcile_claim(self, digest, action, proof=None, rid=None,
-                        claim_id=None):
+                        claim_id=None, expected_status=None):
+        """Operator reconciliation (public entry point, F2 fix
+        round 5 work-gated: a closing/closed instance refuses)."""
+        if not self._enter_work():
+            return False
+        try:
+            return self._reconcile_claim_inner(
+                digest, action, proof=proof, rid=rid,
+                claim_id=claim_id, expected_status=expected_status)
+        finally:
+            self._exit_work()
+
+    def _reconcile_claim_inner(self, digest, action, proof=None,
+                               rid=None, claim_id=None,
+                               expected_status=None):
         """Operator reconciliation of an UNRESOLVED claim (F2), or
         of a `claimed`/`active` claim whose owner is PROVABLY dead
         (fix round 4): a different instance token is not proof of
@@ -1485,8 +1685,11 @@ class Cage:
         in `claimed`/`active` refuses — its signer handoff is live
         or imminent. Authority comes only from the construction-
         time operator verifier (a boolean proof denies); the call
-        must bind the exact claim id AND reservation id. action is
-        'complete' or 'release'. Returns True when updated."""
+        must bind the exact claim id AND reservation id. Fix round
+        5: the caller must also supply expected_status, and the
+        claim's current status must EQUAL it exactly — membership
+        in a set of recoverable statuses is NOT accepted. action
+        is 'complete' or 'release'. Returns True when updated."""
         if action not in ("complete", "release"):
             return False
         if not self._operator_ok(proof):
@@ -1494,11 +1697,16 @@ class Cage:
         if not isinstance(rid, str) or not rid or \
                 not isinstance(claim_id, str) or not claim_id:
             return False
+        if expected_status not in ("unresolved", "claimed",
+                                   "active"):
+            return False
         with self._locked():
             claims, err = self._load_claims()
             if err or digest not in claims:
                 return False
             claim = claims[digest]
+            if claim["status"] != expected_status:
+                return False  # exact status equality (F2, round 5)
             if claim["status"] == "unresolved":
                 pass  # the standing reconciliation path
             elif claim["status"] in ("claimed", "active"):
@@ -1557,6 +1765,14 @@ class Cage:
           presence alone never clears. The reservation is NEVER
           released here (its claim is still live) -> 'cleared',
           else 'blocked'.
+          Fix round 5: claims are matched BY THE INTENT'S
+          CLAIM_ID (claim ids are intent-born). A claim for the
+          same digest with a DIFFERENT claim id is an earlier
+          attempt, not this intent's claim: if it is `released`,
+          recovery ignores it entirely (never blocks on it, never
+          touches it) and proceeds on the intent's own
+          reservation evidence below; if it is in a live status,
+          the state is ambiguous -> 'blocked' (fail closed).
         - no claim: identify the reservation the intent made. If
           the journal carries the tracker rid, that exact rid must
           be pending, else 'blocked'. Otherwise, when the journal
@@ -1595,16 +1811,29 @@ class Cage:
         jrid = journal.get("rid")
         if isinstance(digest, str) and digest in claims:
             claim = claims[digest]
-            if journal.get("claim_id") not in (None,
-                                               claim["claim_id"]):
+            jcid = journal.get("claim_id")
+            if isinstance(jcid, str) and jcid and \
+                    jcid == claim["claim_id"]:
+                # THIS intent's claim landed — the exact identity
+                # checks apply in full (claim id, reservation id,
+                # and the reservation's actual existence).
+                if isinstance(jrid, str) and jrid and \
+                        jrid != claim["rid"]:
+                    return "blocked"
+                if not any(e["rid"] == claim["rid"]
+                           for e in entries):
+                    return "blocked"
+                self._journal_clear()
+                return "cleared"
+            if claim["status"] != "released":
+                # A DIFFERENT attempt's claim for this digest in a
+                # live status: not this intent's claim, and not
+                # safely ignorable — fail closed.
                 return "blocked"
-            if isinstance(jrid, str) and jrid and \
-                    jrid != claim["rid"]:
-                return "blocked"
-            if not any(e["rid"] == claim["rid"] for e in entries):
-                return "blocked"
-            self._journal_clear()
-            return "cleared"
+            # An earlier RELEASED attempt for the same digest
+            # (F2, fix round 5): not the current intent's claim.
+            # Ignore it — do not block on it, do not touch it —
+            # and proceed on the intent's own evidence below.
         if not (isinstance(digest, str) and len(digest) == 64):
             return "blocked"
         match_rid = None
@@ -1662,6 +1891,8 @@ class Cage:
             "owner_count_at_decision":
                 journal.get("owner_count_at_decision"),
             "offer_objects": journal.get("offer_objects", 0),
+            "expected_offer_sequence":
+                journal.get("expected_offer_sequence"),
             "owner_token": journal.get("owner_token"),
             "owner_pid": journal.get("owner_pid"),
             "trigger_id": journal.get("trigger_id"),
@@ -1683,7 +1914,16 @@ class Cage:
         runs the same idempotent recovery as the automatic path
         (adopt-or-clear, never releasing a live claim's reservation)
         and may also clear legacy journals. Requires verifier-
-        authenticated operator authority."""
+        authenticated operator authority. Work-gated (F2, fix
+        round 5): a closing/closed instance refuses."""
+        if not self._enter_work():
+            return False
+        try:
+            return self._reconcile_journal_inner(proof=proof)
+        finally:
+            self._exit_work()
+
+    def _reconcile_journal_inner(self, proof=None):
         if not self._operator_ok(proof):
             return False
         with self._locked():
@@ -1761,31 +2001,74 @@ class Cage:
 
     # ---------- the cage evaluation (F7: never raises) ----------
 
+    @staticmethod
+    def _empty_result():
+        return {"allowed": False, "usable": False, "denials": [],
+                "rid": None, "claim_id": None, "signature": None,
+                "tx_sha256": None, "rule_slot": None, "warnings": [],
+                "audit_final_recorded": False,
+                "audit_authorized_recorded": False,
+                "completion_recorded": False,
+                "claim_completion_recorded": False,
+                "completion_audit_recorded": False,
+                "retained_for_reconciliation": False}
+
     def evaluate(self, prop, prop_path, context=None):
         """Run all cage checks; sign at most once, only on a full
-        pass. Returns a result dict and NEVER raises for malformed
-        inputs — bad shapes come back as denials. Result fields
-        report each completion stage separately (F7):
-        claim_completion_recorded, completion_audit_recorded,
-        audit_final_recorded; `usable` is True only when a recorded
-        terminal completion exists and the token may be handed off."""
-        result = {"allowed": False, "usable": False, "denials": [],
-                  "rid": None, "claim_id": None, "signature": None,
-                  "tx_sha256": None, "rule_slot": None, "warnings": [],
-                  "audit_final_recorded": False,
-                  "audit_authorized_recorded": False,
-                  "completion_recorded": False,
-                  "claim_completion_recorded": False,
-                  "completion_audit_recorded": False,
-                  "retained_for_reconciliation": False}
-        if isinstance(context, dict):
-            slot = context.get("rule_slot")
+        pass (public entry point, F2 fix round 5 work-gated: a
+        closing/closed instance refuses new work with an explicit
+        closed denial)."""
+        if not self._enter_work():
+            result = self._empty_result()
+            if _is_dictlike(context):
+                slot = context.get("rule_slot")
+                result["rule_slot"] = slot \
+                    if isinstance(slot, str) else None
+                if isinstance(prop, dict) and \
+                        isinstance(prop.get("tx_sha256"), str):
+                    result["tx_sha256"] = prop["tx_sha256"]
+            result["denials"].append(
+                "cage instance is closed — refusing new work (F2)")
+            result["audit_final_recorded"] = self._audit({
+                "event": "evaluate_final",
+                "rule_slot": result["rule_slot"],
+                "tx_sha256": result["tx_sha256"],
+                "verdict": "deny", "usable": False,
+                "denials": list(result["denials"]),
+                "rid": None, "warnings": []})
+            return result
+        try:
+            return self._evaluate_impl(prop, prop_path, context)
+        finally:
+            self._exit_work()
+
+    def _evaluate_impl(self, prop, prop_path, context=None):
+        """The evaluation body (see evaluate). Returns a result
+        dict and NEVER raises for malformed inputs — bad shapes
+        come back as denials. Result fields report each completion
+        stage separately (F7): claim_completion_recorded,
+        completion_audit_recorded, audit_final_recorded; `usable`
+        is True only when a recorded terminal completion exists
+        and the token may be handed off."""
+        result = self._empty_result()
+        # F1 (fix round 5): PRIVATE CONTEXT SNAPSHOT, taken before
+        # anything is read from the context — the same discipline
+        # as the transaction snapshot. Every reference (rule slot,
+        # trigger_id, observation_id, ledger_index) is read from
+        # this frozen copy only; NO code path in the evaluation
+        # reads the caller's original context object again, so a
+        # caller mutating its context mid-evaluation cannot swap
+        # the trigger or the quote the claim acts on.
+        snap = _freeze(copy.deepcopy(context)) \
+            if isinstance(context, dict) else context
+        if _is_dictlike(snap):
+            slot = snap.get("rule_slot")
             result["rule_slot"] = slot if isinstance(slot, str) else None
             if isinstance(prop, dict) and \
                     isinstance(prop.get("tx_sha256"), str):
                 result["tx_sha256"] = prop["tx_sha256"]
         try:
-            self._evaluate_inner(prop, prop_path, context, result)
+            self._evaluate_inner(prop, prop_path, snap, result)
         except Exception as e:  # last-resort fail-closed (F7)
             result["allowed"] = False
             result["usable"] = False
@@ -1807,9 +2090,15 @@ class Cage:
         denials = result["denials"]
 
         # --- 0. input shapes, config validity, initialization ---
-        if not isinstance(context, dict):
+        if not _is_dictlike(context):
             denials.append("context is not a dict — refusing")
             return
+        if isinstance(context, dict):
+            # Defensive: a plain dict reaching here directly (not
+            # via evaluate) gets the same private snapshot (F1,
+            # fix round 5). From here on, `context` IS the frozen
+            # snapshot — the caller's object is never read again.
+            context = _freeze(copy.deepcopy(context))
         slot = context.get("rule_slot")
         if slot is not None and not isinstance(slot, str):
             denials.append("rule_slot is not a string — refusing")
@@ -1867,7 +2156,7 @@ class Cage:
                 ("balance_ref", {"ledger_index"})):
             ref = context.get(ref_key)
             if ref is not None and (
-                    not isinstance(ref, dict)
+                    not _is_dictlike(ref)
                     or not set(ref.keys()) <= allowed_keys):
                 denials.append(
                     f"{ref_key} must be a reference carrying only "
@@ -1961,7 +2250,12 @@ class Cage:
                 f"{TESTNET_ID} — refusing")
 
         # --- F1: rule trigger established on the trusted side ---
-        trigger = self._resolve_trigger(context, result, now)
+        # Fix round 5: resolution also returns the quote record it
+        # validated for a recurring trigger's bound observation;
+        # that VERY record is carried into the offer checks below
+        # — the price path never re-reads a reference.
+        trigger, validated_quote = self._resolve_trigger(
+            context, result, now)
         if trigger is not None and slot is not None and \
                 trigger["rule_slot"] != slot:
             denials.append(
@@ -2103,7 +2397,8 @@ class Cage:
 
         # --- 10. OfferCreate venue rule (trusted quote, F1/F5) ---
         if ttype == "OfferCreate":
-            denials += self._offer_checks(tx, context, now)
+            denials += self._offer_checks(tx, context, now,
+                                          validated_quote)
 
         # --- 11. balance floor, for EVERY tx (F4) ---
         if balance_ev is not None and entries is not None \
@@ -2176,7 +2471,13 @@ class Cage:
             # released (e.g. after a pre-result signer failure).
             # The consumption list computed here is committed in
             # the SAME claims-document write as the claim below.
-            trigger_id = context.get("trigger_id")
+            # F1 (fix round 5): the trigger id comes FROM THE
+            # VALIDATED TRIGGER RECORD carried through the
+            # evaluation — never re-read from the caller's context
+            # (which is a frozen snapshot besides) — so the claim
+            # consumes exactly the trigger that authorized it.
+            trigger_id = trigger.get("trigger_id") \
+                if trigger is not None else None
             one_shot = trigger is not None and \
                 trigger.get("kind") == "one_shot"
             consumed_list = None
@@ -2230,6 +2531,9 @@ class Cage:
                 "balance_ledger_index": balance_ev["ledger_index"],
                 "owner_count_at_decision": balance_ev["owner_count"],
                 "offer_objects": 1 if ttype == "OfferCreate" else 0,
+                "expected_offer_sequence":
+                    tx.get("Sequence") if ttype == "OfferCreate"
+                    else None,
                 "owner_token": self._instance_token,
                 "owner_pid": os.getpid(),
                 "ts": now}
@@ -2278,6 +2582,9 @@ class Cage:
                         balance_ev["owner_count"],
                     "offer_objects":
                         1 if ttype == "OfferCreate" else 0,
+                    "expected_offer_sequence":
+                        tx.get("Sequence") if ttype == "OfferCreate"
+                        else None,
                     "owner_token": self._instance_token,
                     "owner_pid": os.getpid(),
                     "trigger_id": trigger_id,
@@ -2501,7 +2808,7 @@ class Cage:
         was already denied as raw evidence."""
         for key in keys:
             ref = context.get(key)
-            if isinstance(ref, dict) and field in ref:
+            if _is_dictlike(ref) and field in ref:
                 return ref[field]
             if key == field and isinstance(ref, (str, int)) \
                     and not isinstance(ref, bool):
@@ -2522,47 +2829,53 @@ class Cage:
         one-shot consumption is read from the claims document
         (where it is committed with the claim) and re-checked
         under the claim lock. Denials are appended to result;
-        returns the record or None."""
+        returns (record, validated_quote) — the record is None on
+        any failure. Fix round 5: for a recurring trigger, the
+        quote record validated here is RETURNED and carried
+        through the evaluation, so the OfferCreate price check
+        prices against this very record, never a reference
+        re-read later."""
         denials = result["denials"]
         tid = context.get("trigger_id")
         if not isinstance(tid, str) or not tid:
             denials.append("no trusted rule trigger reference in "
                            "context — refusing (F1)")
-            return None
+            return None, None
         rec = self._reader_fetch("trigger", tid)
         if rec is None:
             denials.append("rule trigger is not resolvable by the "
                            "trusted evidence reader — refusing (F1)")
-            return None
+            return None, None
         if rec.get("trigger_id") != tid:
             denials.append("trigger record id does not match the "
                            "reference — refusing (F1)")
-            return None
+            return None, None
         if not isinstance(rec.get("rule_slot"), str) or \
                 not rec["rule_slot"]:
             denials.append("trigger record has no rule slot "
                            "— refusing (F1)")
-            return None
+            return None, None
         if rec.get("account") != self.config.get("bot_account"):
             denials.append("trigger record account does not match "
                            "the configured bot account — refusing (F1)")
-            return None
+            return None, None
         if rec.get("network") != TESTNET:
             denials.append("trigger record network is not "
                            "xahau-testnet — refusing (F1)")
-            return None
+            return None, None
         issued, expires = rec.get("issued_at"), rec.get("expires_at")
         if not _is_time(issued) or not _is_time(expires):
             denials.append("trigger record lacks a validity window "
                            "(issued_at/expires_at) — refusing (F1)")
-            return None
+            return None, None
         if float(issued) > now:
             denials.append("trigger is not yet valid — refusing (F1)")
-            return None
+            return None, None
         if float(expires) <= now:
             denials.append("trigger is expired — refusing (F1)")
-            return None
+            return None, None
         kind = rec.get("kind")
+        validated_quote = None
         if kind == "one_shot":
             bound = rec.get("proposal_digest")
             if not isinstance(bound, str) or \
@@ -2570,16 +2883,16 @@ class Cage:
                 denials.append(
                     "one-shot trigger is not bound to this proposal "
                     "digest — refusing (F1)")
-                return None
+                return None, None
             st, serr = self._load_cage_state()
             if serr:
                 denials.append(serr)
-                return None
+                return None, None
             if tid in self._consumed_triggers():
                 denials.append(
                     "one-shot trigger has already been consumed "
                     "— refusing (F1)")
-                return None
+                return None, None
         elif kind == "recurring":
             bound_obs = rec.get("observation_id")
             obs = self._ref_value(context, ("quote", "quote_ref",
@@ -2590,24 +2903,25 @@ class Cage:
                 denials.append(
                     "recurring trigger is not bound to this "
                     "decision's evidence observation — refusing (F1)")
-                return None
+                return None, None
             # F1 (fix round 4): the bound observation is RESOLVED
             # and verified through the trusted reader for EVERY
             # recurring use, not only OfferCreate — identity,
             # source, network, configured book, and freshness
-            # against the trusted clock. OfferCreate adds its
-            # price checks on top in _offer_checks.
-            _q, qdenials = self._resolve_quote_record(bound_obs,
-                                                      now)
+            # against the trusted clock. Fix round 5: the resolved
+            # record is carried out (validated_quote) — the
+            # OfferCreate price checks run on THIS record.
+            validated_quote, qdenials = \
+                self._resolve_quote_record(bound_obs, now)
             if qdenials:
                 denials += qdenials
-                return None
+                return None, None
         else:
             denials.append(
                 f"trigger record kind {kind!r} is not a recognized "
                 f"binding kind — refusing (F1)")
-            return None
-        return rec
+            return None, None
+        return rec, validated_quote
 
     def _resolve_balance(self, context, now):
         """Resolve + validate the balance record through the trusted
@@ -2720,7 +3034,7 @@ class Cage:
 
     # ---------- venue rule (check 10, F1/F5) ----------
 
-    def _offer_checks(self, tx, context, now):
+    def _offer_checks(self, tx, context, now, validated_quote=None):
         denials = []
         direction = self.config.get("direction") or {}
         spend_asset = direction.get("spend_asset")
@@ -2749,18 +3063,27 @@ class Cage:
                 f"{accum_asset} — refusing")
             return denials
         # F1: the quote is resolved through the TRUSTED reader by
-        # reference — never taken from the proposal caller.
-        oid = self._ref_value(context, ("quote", "quote_ref",
-                                        "observation_id"),
-                              "observation_id")
-        if not isinstance(oid, str) or not oid:
-            denials.append("no quote reference in context — refusing "
-                           "(F1)")
-            return denials
-        quote, qdenials = self._resolve_quote_record(oid, now)
-        denials += qdenials
-        if quote is None:
-            return denials
+        # reference — never taken from the proposal caller. Fix
+        # round 5: when trigger resolution already validated a
+        # quote record (a recurring trigger's bound observation),
+        # THAT record is priced against — the reference is not
+        # re-read and the record is not re-resolved. Otherwise
+        # the reference comes from the frozen context snapshot
+        # and is resolved once, here.
+        if validated_quote is not None:
+            quote = validated_quote
+        else:
+            oid = self._ref_value(context, ("quote", "quote_ref",
+                                            "observation_id"),
+                                  "observation_id")
+            if not isinstance(oid, str) or not oid:
+                denials.append("no quote reference in context "
+                               "— refusing (F1)")
+                return denials
+            quote, qdenials = self._resolve_quote_record(oid, now)
+            denials += qdenials
+            if quote is None:
+                return denials
         raw_price = quote.get("price")
         if isinstance(raw_price, bool) or not isinstance(
                 raw_price, (str, int, Decimal)):
@@ -2825,8 +3148,18 @@ class Cage:
         view has reached: the offer exists, so its reserve is part
         of the reserve the view already reports, and the potential
         increase is not added again for this claim (only this
-        claim)."""
-        if isinstance(claim.get("reserve_released_by"), dict):
+        claim).
+
+        Fix round 5: the persisted release record is validated
+        FIELD BY FIELD here too (a malformed record is not
+        evidence), and the offer record must match the APPROVED
+        offer identity persisted on the claim at claim time —
+        its sequence must EQUAL the claim's
+        expected_offer_sequence (any nonnegative sequence no
+        longer passes), its ledger index must be POSITIVE and no
+        later than the balance view's, and its network must be
+        the configured testnet network."""
+        if _valid_release_record(claim.get("reserve_released_by")):
             return True
         claim_id = claim.get("claim_id")
         if not isinstance(claim_id, str) or not claim_id:
@@ -2840,10 +3173,16 @@ class Cage:
             return False
         if rec.get("account") != self.config.get("bot_account"):
             return False
-        if not _is_int(rec.get("sequence")) or rec["sequence"] < 0:
+        if rec.get("network") != TESTNET:
+            return False
+        expected = claim.get("expected_offer_sequence")
+        seq = rec.get("sequence")
+        if not _is_int(expected) or not _is_int(seq) or \
+                seq != expected:
             return False
         oli = rec.get("ledger_index")
-        if not _is_int(oli) or oli > balance_ev["ledger_index"]:
+        if not _is_int(oli) or oli <= 0 or \
+                oli > balance_ev["ledger_index"]:
             return False
         return True
 
