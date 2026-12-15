@@ -72,6 +72,7 @@ class MemReader:
         self.quotes = {}
         self.balances = {}
         self.triggers = {}
+        self.offers = {}
 
     def get_quote(self, observation_id):
         return self.quotes.get(observation_id)
@@ -81,6 +82,9 @@ class MemReader:
 
     def get_trigger(self, trigger_id):
         return self.triggers.get(trigger_id)
+
+    def get_offer(self, claim_id):
+        return self.offers.get(claim_id)
 
 
 class FakeClock:
@@ -205,6 +209,16 @@ class Env:
     def reg_outcome(self, outcome_id, verdict):
         """Register a validated outcome with the trusted verifier."""
         self.outcomes[outcome_id] = verdict
+
+    def offer_ev(self, claim_id, digest, **kw):
+        """Register a trusted OFFER record for a claim (F4, fix
+        round 4): ledger evidence identifying the claimed offer
+        itself, resolved through the reader by claim id."""
+        rec = {"claim_id": claim_id, "tx_sha256": digest,
+               "account": ACCT, "sequence": 1, "ledger_index": 1}
+        rec.update(kw)
+        self.reader.offers[claim_id] = rec
+        return rec
 
     def propose(self, tx, network="xahau-testnet", action="send",
                 account=ACCT):
@@ -1265,6 +1279,12 @@ claim = claims[prop["tx_sha256"]]
 own = env.cage.reconcile_claim(prop["tx_sha256"], "release",
                                proof=OP_TOKEN, rid=claim["rid"],
                                claim_id=claim["claim_id"])
+# Fix round 4: the crashed instance is still ALIVE in this process
+# and holds its ownership flock — a second instance must refuse
+# while it lives (see the F2rrr fence tests). Death is simulated
+# by close(), which releases the fence exactly as process death
+# would via the OS.
+env.cage.close()
 cage_b = _second_instance(env)
 ok_b = cage_b.reconcile_claim(prop["tx_sha256"], "release",
                               proof=OP_TOKEN, rid=claim["rid"],
@@ -1303,6 +1323,7 @@ claim = claims[prop["tx_sha256"]]
 own = env.cage.reconcile_claim(prop["tx_sha256"], "release",
                                proof=OP_TOKEN, rid=claim["rid"],
                                claim_id=claim["claim_id"])
+env.cage.close()   # fix round 4: owner death releases the fence
 cage_b = _second_instance(env)
 ok_b = cage_b.reconcile_claim(prop["tx_sha256"], "complete",
                               proof=OP_TOKEN, rid=claim["rid"],
@@ -1501,9 +1522,14 @@ r2 = env.cage.evaluate(prop2, path2,
                        {"rule_slot": "R3",
                         "trigger_id": trig("R3", prop=prop2),
                         "balance_evidence": view2})
-check("F4rr newer ledger WITH owner-count reflection releases "
-      "the earlier offer's reserve",
-      r1["allowed"] and r2["allowed"] and env.signer.calls == 2)
+# Fix round 4 SUPERSEDES the round-3 reflection rule: an aggregate
+# owner-count increase alone releases NOTHING (it does not identify
+# the offer). The commitment stands until per-claim evidence —
+# see the F4rrr tests below.
+check("F4rr owner-count increase ALONE no longer releases the "
+      "earlier offer's reserve (aggregate crediting removed)",
+      r1["allowed"] and not r2["allowed"] and env.signer.calls == 1
+      and any("pending offer reserves" in d for d in r2["denials"]))
 
 env = Env(signer=RaisingSigner())
 view1 = bal_ev(balance_xah="13.25", reserve_xah="2", owner_count=10)
@@ -1574,6 +1600,493 @@ env = Env(cfg=cage_config(spend_limits={
     f"EURGH.{ISS}": {"per_tx": "3", "per_day": "100"}}))
 check("F6rr colliding aliases resolve to the minimum (cage table)",
       env.cage.effective_limits[ACCUM]["per_tx"] == Decimal("3"))
+
+# =====================================================================
+# SOL fix round 4 (REVISE on 1bf803b) — remainders F1-F4
+# (F5, F6, F7 closed and untouched)
+# =====================================================================
+
+# ---------- F1rrr: consumption rechecked under the claim lock -------
+class BarrierReader(MemReader):
+    """Arranges SOL's exact overlap: the barrier syncs the two
+    trigger lookups so BOTH evaluations pass the unlocked
+    consumption check; the SECOND balance lookup then sleeps, so
+    the overlapping evaluation reaches the claim lock only after
+    the first attempt has consumed the trigger AND released its
+    claim (pre-result failure) — at that point the duplicate
+    check no longer blocks it, and only the claim-time
+    consumption recheck can deny it."""
+
+    def __init__(self):
+        super().__init__()
+        self.barrier = threading.Barrier(2)
+        self.calls = 0
+        self.bal_calls = 0
+        self._mutex = threading.Lock()
+
+    def get_trigger(self, trigger_id):
+        with self._mutex:
+            self.calls += 1
+            n = self.calls
+        if n <= 2:
+            self.barrier.wait(5)
+            time.sleep(0.05)
+        return super().get_trigger(trigger_id)
+
+    def get_balance(self, account, ledger_index):
+        with self._mutex:
+            self.bal_calls += 1
+            n = self.bal_calls
+        if n == 2:
+            time.sleep(0.5)
+        return super().get_balance(account, ledger_index)
+
+
+class FailOnceSigner(A.StubSigner):
+    """First call fails pre-result (its claim is released); any
+    later call would succeed — the overlapping evaluation must
+    never reach the stub."""
+
+    def sign(self, tx):
+        if self.calls == 0:
+            self.calls += 1
+            raise A.PreResultFailure("first attempt fails pre-result")
+        return super().sign(tx)
+
+
+env = Env(signer=FailOnceSigner())
+barrier_reader = BarrierReader()
+env.reader = barrier_reader
+env.cage.evidence_reader = barrier_reader
+_CUR["reader"] = barrier_reader
+prop, path = env.propose(pay_tx())
+ctx = pay_ctx(prop=prop)
+results = []
+threads = [threading.Thread(
+    target=lambda: results.append(env.cage.evaluate(prop, path, ctx)))
+    for _ in range(2)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+pre_result = [r for r in results
+              if any("failed before producing a result" in d
+                     for d in r["denials"])]
+consumed_hit = [r for r in results
+                if any("consumed" in d for d in r["denials"])]
+check("F1rrr overlapping one-shot evaluations: both pass the "
+      "unlocked check, exactly one reaches the stub, the other "
+      "denies at claim time on consumption",
+      env.signer.calls == 1 and len(results) == 2
+      and len(pre_result) == 1 and len(consumed_hit) == 1
+      and all(not r["allowed"] for r in results))
+
+# ---------- F1rrr: journal <-> consumption agreement -----------------
+env = Env()
+prop, path = env.propose(pay_tx())
+tid = trig("R4", prop=prop)
+(env.cage.journal_path).write_text(json.dumps(
+    {"status": "intent", "intent_id": "intent-noconsume",
+     "tx_sha256": "cd" * 32, "claim_id": "c-noconsume",
+     "rid": None, "rule_slot": "R4", "trigger_id": tid,
+     "trigger_kind": "one_shot", "pre_existing_rids": [],
+     "spends": {"XAH": "5"}, "offer_reserve_increase": "0",
+     "balance_ledger_index": 1000, "owner_count_at_decision": 10,
+     "offer_objects": 0, "owner_token": "dead-instance",
+     "owner_pid": 99999, "ts": time.time()}))
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop, trigger_id=tid))
+claims_doc = json.loads(env.cage.claims_path.read_text())
+check("F1rrr journal cleared with NO reservation: the intent's "
+      "trigger is NOT consumed by recovery — the real evaluation "
+      "proceeds and consumes it once, by its own claim",
+      r["allowed"] and env.signer.calls == 1
+      and claims_doc["consumed_triggers"] == [tid])
+
+env = Env()
+digest_b = "ef" * 32
+tid_b = "trig-adopted"
+(env.cage.data_dir / "state.json").write_text(json.dumps({"entries": [
+    {"rid": "r-adopt4", "ts": int(time.time()), "asset": "XAH",
+     "amount": "5.000015", "status": "pending", "tx_hash": digest_b,
+     "last_ledger": 999999}]}))
+(env.cage.journal_path).write_text(json.dumps(
+    {"status": "intent", "intent_id": "intent-adopt4",
+     "tx_sha256": digest_b, "claim_id": "c-adopt4",
+     "rid": None, "rule_slot": "R4", "trigger_id": tid_b,
+     "trigger_kind": "one_shot", "spends": {"XAH": "5.000015"},
+     "offer_reserve_increase": "0", "balance_ledger_index": 1000,
+     "owner_count_at_decision": 10, "offer_objects": 0,
+     "owner_token": "dead-instance", "owner_pid": 99999,
+     "ts": time.time()}))
+prop, path = env.propose(pay_tx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+claims_doc = json.loads(env.cage.claims_path.read_text())
+check("F1rrr journal adoption commits the intent's one-shot "
+      "consumption WITH the adopted claim (same claims write)",
+      not r["allowed"] and env.signer.calls == 0
+      and claims_doc["claims"][digest_b]["status"] == "unresolved"
+      and claims_doc["consumed_triggers"] == [tid_b])
+
+env = Env()
+digest_c = "ab" * 32
+tid_c = "trig-landed"
+(env.cage.data_dir / "state.json").write_text(json.dumps({"entries": [
+    {"rid": "r-live4", "ts": int(time.time()), "asset": "XAH",
+     "amount": "5", "status": "pending", "tx_hash": digest_c,
+     "last_ledger": 999999}]}))
+(env.cage.claims_path).write_text(json.dumps(
+    {"schema_version": 1, "consumed_triggers": [tid_c],
+     "claims": {digest_c: {
+         "status": "claimed", "claim_id": "c-live4",
+         "rid": "r-live4", "ts": time.time(), "rule_slot": "R4",
+         "spends": {"XAH": "5"}, "offer_reserve_increase": "0",
+         "balance_ledger_index": 1000,
+         "handoff_token": None, "signature": None}}}))
+(env.cage.journal_path).write_text(json.dumps(
+    {"status": "intent", "intent_id": "intent-landed",
+     "tx_sha256": digest_c, "claim_id": "c-live4",
+     "rid": "r-live4", "rule_slot": "R4", "trigger_id": tid_c,
+     "trigger_kind": "one_shot", "spends": {"XAH": "5"},
+     "offer_reserve_increase": "0", "balance_ledger_index": 1000,
+     "owner_count_at_decision": 10, "offer_objects": 0,
+     "owner_token": "dead-instance", "owner_pid": 99999,
+     "ts": time.time()}))
+prop, path = env.propose(pay_tx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+claims_doc = json.loads(env.cage.claims_path.read_text())
+entries = json.loads(
+    (env.cage.data_dir / "state.json").read_text())["entries"]
+check("F1rrr claim landed + journal leftover: journal cleared, "
+      "claim, reservation, and consumption all intact",
+      r["allowed"] and not env.cage.journal_path.exists()
+      and claims_doc["claims"][digest_c]["status"] == "claimed"
+      and tid_c in claims_doc["consumed_triggers"]
+      and any(e["rid"] == "r-live4" for e in entries))
+
+# ---------- F1rrr: recurring observation verified for ALL types -----
+env = Env()
+q = quote_ev(timestamp=time.time() - 1000)
+tid = trig("R4", kind="recurring", observation_id=q["observation_id"])
+prop, path = env.propose(pay_tx())
+env.denied("F1rrr recurring trigger with a STALE bound observation "
+           "denies a Payment (observation verified for all types), "
+           "stub 0", prop, path,
+           {"rule_slot": "R4", "balance_evidence": bal_ev(),
+            "trigger_id": tid, "quote": q})
+
+env = Env()
+q = quote_ev()
+tid = trig("R4", kind="recurring", observation_id=q["observation_id"])
+prop, path = env.propose(pay_tx())
+r = env.cage.evaluate(prop, path,
+                      {"rule_slot": "R4", "balance_evidence": bal_ev(),
+                       "trigger_id": tid, "quote": q})
+check("F1rrr recurring trigger with a fresh bound observation "
+      "authorizes a Payment",
+      r["allowed"] and env.signer.calls == 1)
+
+env = Env()
+q = quote_ev()
+tid = trig("R3", kind="recurring", observation_id=q["observation_id"])
+prop, path = env.propose(claim_tx(), action="claim")
+r = env.cage.evaluate(prop, path,
+                      {"rule_slot": "R3", "balance_evidence": bal_ev(),
+                       "trigger_id": tid, "quote": q})
+check("F1rrr recurring trigger authorizes a ClaimReward on its "
+      "bound observation",
+      r["allowed"] and env.signer.calls == 1)
+
+# ---------- F1rrr: pre-handoff mutation seam --------------------------
+env = Env()
+prop, path = env.propose(pay_tx())
+digest0 = prop["tx_sha256"]
+
+def _mutate_caller_tx():
+    prop["tx"]["Amount"] = C.xah_to_drops(Decimal("999"))
+    prop["tx"]["Fee"] = "999999"
+
+env.cage.pre_handoff_hook = _mutate_caller_tx
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+check("F1rrr mutation of the caller's tx AT the pre-handoff seam "
+      "(after snapshot, before signer) cannot change the signed "
+      "bytes", r["allowed"] and env.signer.signed == [digest0]
+      and r["signature"] == "STUBSIG:" + digest0)
+
+# ---------- F2rrr: the durable ownership fence ------------------------
+env = Env()
+digest_f = "aa" * 32
+(env.cage.data_dir / "state.json").write_text(json.dumps({"entries": [
+    {"rid": "r-fence", "ts": int(time.time()), "asset": "XAH",
+     "amount": "5", "status": "pending", "tx_hash": digest_f,
+     "last_ledger": 999999}]}))
+(env.cage.claims_path).write_text(json.dumps(
+    {"schema_version": 1, "consumed_triggers": [],
+     "claims": {digest_f: {
+         "status": "active", "claim_id": "c-fence",
+         "rid": "r-fence", "ts": time.time(), "rule_slot": "R4",
+         "spends": {"XAH": "5"}, "offer_reserve_increase": "0",
+         "balance_ledger_index": 1000,
+         "owner_token": env.cage._instance_token,
+         "owner_pid": os.getpid(),
+         "handoff_token": "tok", "signature": None}}}))
+cage_b = _second_instance(env)
+refused_live = cage_b.reconcile_claim(
+    digest_f, "release", proof=OP_TOKEN, rid="r-fence",
+    claim_id="c-fence") is False
+env.cage.close()
+ok_dead = cage_b.reconcile_claim(
+    digest_f, "release", proof=OP_TOKEN, rid="r-fence",
+    claim_id="c-fence") is True
+entries = json.loads(
+    (env.cage.data_dir / "state.json").read_text())["entries"]
+claims = json.loads(env.cage.claims_path.read_text())["claims"]
+check("F2rrr ownership fence: a second LIVE instance cannot "
+      "reconcile the first instance's active claim; after the "
+      "owner closes (death), it can",
+      refused_live and ok_dead and entries == []
+      and claims[digest_f]["status"] == "released")
+
+env = Env()
+prop, path = env.propose(pay_tx())
+attempt = {}
+
+def _second_instance_reconcile():
+    claims_now = json.loads(
+        env.cage.claims_path.read_text())["claims"]
+    claim_now = claims_now[prop["tx_sha256"]]
+    cage_b = _second_instance(env)
+    attempt["result"] = cage_b.reconcile_claim(
+        prop["tx_sha256"], "release", proof=OP_TOKEN,
+        rid=claim_now["rid"], claim_id=claim_now["claim_id"])
+
+env.cage.pre_handoff_hook = _second_instance_reconcile
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+check("F2rrr second live instance is refused at the UNLOCKED "
+      "pre-handoff boundary while the owner is mid-operation; "
+      "the owner's own evaluation completes",
+      attempt.get("result") is False and r["allowed"]
+      and env.signer.calls == 1)
+
+# ---------- F2rrr: crash at the REAL tracker-write boundary ----------
+env = Env()
+prop, path = env.propose(pay_tx())
+tid = trig("R4", prop=prop)
+orig_jw = env.cage._journal_write
+
+def _crash_after_reserve(entry):
+    if entry.get("rid"):
+        raise OSError("crash after the tracker write, before the "
+                      "journal could record the reservation id")
+    return orig_jw(entry)
+
+env.cage._journal_write = _crash_after_reserve
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop, trigger_id=tid))
+del env.cage._journal_write
+entries = json.loads(
+    (env.cage.data_dir / "state.json").read_text())["entries"]
+tracker_rids = {e["rid"] for e in entries
+                if e["status"] == "pending"}
+journal_kept = env.cage.journal_path.exists()
+rec_j = env.cage.reconcile_journal(proof=OP_TOKEN)
+claims_doc = json.loads(env.cage.claims_path.read_text())
+adopted = claims_doc["claims"].get(prop["tx_sha256"]) or {}
+rec_c = env.cage.reconcile_claim(
+    prop["tx_sha256"], "release", proof=OP_TOKEN,
+    rid=adopted.get("rid"), claim_id=adopted.get("claim_id"))
+entries_after = json.loads(
+    (env.cage.data_dir / "state.json").read_text())["entries"]
+r2 = env.cage.evaluate(prop, path, pay_ctx(prop=prop, trigger_id=tid))
+check("F2rrr crash after the REAL tracker write (journal rid "
+      "binding patched to fail): recovery identifies the "
+      "reservation by set difference, adopts it bound to the "
+      "tracker rid, and commits the trigger consumption",
+      not r["allowed"] and env.signer.calls == 0 and journal_kept
+      and len(tracker_rids) == 1 and rec_j is True
+      and adopted.get("status") == "unresolved"
+      and adopted.get("rid") in tracker_rids
+      and claims_doc["consumed_triggers"] == [tid]
+      and rec_c is True and entries_after == []
+      and not r2["allowed"])
+
+env = Env()
+(env.cage.data_dir / "state.json").write_text(json.dumps({"entries": [
+    {"rid": "r-x1", "ts": int(time.time()), "asset": "XAH",
+     "amount": "1", "status": "pending", "tx_hash": None,
+     "last_ledger": None},
+    {"rid": "r-x2", "ts": int(time.time()), "asset": "XAH",
+     "amount": "1", "status": "pending", "tx_hash": None,
+     "last_ledger": None}]}))
+(env.cage.journal_path).write_text(json.dumps(
+    {"status": "intent", "intent_id": "intent-ambig",
+     "tx_sha256": "12" * 32, "claim_id": "c-ambig", "rid": None,
+     "rule_slot": "R4", "trigger_id": None, "trigger_kind": None,
+     "pre_existing_rids": [], "spends": {"XAH": "1"},
+     "offer_reserve_increase": "0", "balance_ledger_index": 1000,
+     "owner_count_at_decision": 10, "offer_objects": 0,
+     "owner_token": "dead-instance", "owner_pid": 99999,
+     "ts": time.time()}))
+prop, path = env.propose(pay_tx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+check("F2rrr two new reservations against one intent: recovery "
+      "BLOCKS rather than guessing, journal retained",
+      not r["allowed"] and env.signer.calls == 0
+      and env.cage.journal_path.exists())
+
+env = Env()
+digest_m = "34" * 32
+(env.cage.data_dir / "state.json").write_text(json.dumps({"entries": [
+    {"rid": "r-real", "ts": int(time.time()), "asset": "XAH",
+     "amount": "5", "status": "pending", "tx_hash": digest_m,
+     "last_ledger": 999999}]}))
+(env.cage.claims_path).write_text(json.dumps(
+    {"schema_version": 1, "consumed_triggers": [],
+     "claims": {digest_m: {
+         "status": "claimed", "claim_id": "c-real",
+         "rid": "r-real", "ts": time.time(), "rule_slot": "R4",
+         "spends": {"XAH": "5"}, "offer_reserve_increase": "0",
+         "balance_ledger_index": 1000,
+         "handoff_token": None, "signature": None}}}))
+(env.cage.journal_path).write_text(json.dumps(
+    {"status": "intent", "intent_id": "intent-mismatch",
+     "tx_sha256": digest_m, "claim_id": "c-real",
+     "rid": "r-OTHER", "rule_slot": "R4", "trigger_id": None,
+     "trigger_kind": None, "spends": {"XAH": "5"},
+     "offer_reserve_increase": "0", "balance_ledger_index": 1000,
+     "owner_count_at_decision": 10, "offer_objects": 0,
+     "owner_token": "dead-instance", "owner_pid": 99999,
+     "ts": time.time()}))
+prop, path = env.propose(pay_tx())
+r = env.cage.evaluate(prop, path, pay_ctx(prop=prop))
+check("F2rrr claim-landed recovery refuses to clear when the "
+      "journal's reservation id disagrees with the claim's "
+      "(no digest-presence clearing)",
+      not r["allowed"] and env.signer.calls == 0
+      and env.cage.journal_path.exists())
+
+# ---------- F3rrr: durable kill marker, single route ------------------
+env = Env()
+orig_awj = A.Cage._atomic_write_json
+
+def _state_write_boom(path, obj):
+    if Path(path) == env.cage.state_path:
+        raise OSError("state write boom")
+    return orig_awj(path, obj)
+
+env.cage._atomic_write_json = _state_write_boom
+ok = env.cage.engage_kill("marker-only drill")
+del env.cage._atomic_write_json
+marker = json.loads(env.cage.kill_path.read_text())
+engaged, kerr = env.cage._kill_engaged()
+check("F3rrr kill with the state route failing is engaged on "
+      "the DURABLE marker route alone",
+      ok is True and marker["reason"] == "marker-only drill"
+      and engaged is True and kerr is None)
+
+# ---------- F4rrr: per-claim reserve evidence -------------------------
+env = Env()
+view = bal_ev(balance_xah="13.25", reserve_xah="2")
+prop, path = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view))
+prop2, path2 = env.propose(
+    pay_tx(Sequence=2, Amount=C.xah_to_drops(Decimal("0.1"))))
+r2 = env.cage.evaluate(prop2, path2,
+                       pay_ctx(prop=prop2, balance_evidence=view))
+env.reg_outcome("outcome-fail-1", {
+    "result": "validated_failure", "claim_id": r1["claim_id"],
+    "tx_sha256": r1["tx_sha256"]})
+env.cage.record_outcome("outcome-fail-1")
+r3 = env.cage.evaluate(prop2, path2,
+                       pay_ctx(prop=prop2, balance_evidence=view))
+check("F4rrr a terminal outcome bound to the claim releases "
+      "THAT claim's reserve commitment",
+      r1["allowed"] and not r2["allowed"] and r3["allowed"]
+      and env.signer.calls == 2
+      and any("pending offer reserves" in d for d in r2["denials"]))
+
+env = Env()
+view = bal_ev(balance_xah="13.25", reserve_xah="2")
+prop, path = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view))
+env.reg_outcome("outcome-wrong", {
+    "result": "validated_failure", "claim_id": "not-the-claim",
+    "tx_sha256": r1["tx_sha256"]})
+raised = _raises_valueerror(
+    lambda: env.cage.record_outcome("outcome-wrong"))
+prop2, path2 = env.propose(
+    pay_tx(Sequence=2, Amount=C.xah_to_drops(Decimal("0.1"))))
+r2 = env.cage.evaluate(prop2, path2,
+                       pay_ctx(prop=prop2, balance_evidence=view))
+check("F4rrr an outcome bound to the WRONG claim is refused "
+      "and releases nothing",
+      r1["allowed"] and raised and not r2["allowed"]
+      and env.signer.calls == 1)
+
+env = Env()
+view = bal_ev(balance_xah="13.25", reserve_xah="2")
+prop, path = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view))
+env.reg_outcome("outcome-success-1", {
+    "result": "success", "claim_id": r1["claim_id"],
+    "tx_sha256": r1["tx_sha256"]})
+env.cage.record_outcome("outcome-success-1")
+prop2, path2 = env.propose(
+    pay_tx(Sequence=2, Amount=C.xah_to_drops(Decimal("0.1"))))
+r2 = env.cage.evaluate(prop2, path2,
+                       pay_ctx(prop=prop2, balance_evidence=view))
+check("F4rrr a SUCCESS outcome does not release the reserve "
+      "(the offer may exist — only offer evidence releases it)",
+      r1["allowed"] and not r2["allowed"] and env.signer.calls == 1)
+
+env = Env()
+view = bal_ev(balance_xah="13.25", reserve_xah="2")
+prop, path = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view))
+prop2, path2 = env.propose(
+    pay_tx(Sequence=2, Amount=C.xah_to_drops(Decimal("0.1"))))
+r2 = env.cage.evaluate(prop2, path2,
+                       pay_ctx(prop=prop2, balance_evidence=view))
+env.offer_ev(r1["claim_id"], r1["tx_sha256"], sequence=1,
+             ledger_index=view["ledger_index"])
+r3 = env.cage.evaluate(prop2, path2,
+                       pay_ctx(prop=prop2, balance_evidence=view))
+check("F4rrr trusted offer evidence identifying the claimed "
+      "offer releases that claim's commitment",
+      r1["allowed"] and not r2["allowed"] and r3["allowed"]
+      and env.signer.calls == 2)
+
+env = Env()
+view = bal_ev(balance_xah="30", reserve_xah="2")
+prop1, path1 = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop1, path1,
+                       offer_ctx(prop=prop1, balance_evidence=view))
+prop2, path2 = env.propose(offer_tx(Sequence=2), action="buy")
+r2 = env.cage.evaluate(prop2, path2,
+                       offer_ctx(prop=prop2, balance_evidence=view))
+view_b = bal_ev(balance_xah="28.1", reserve_xah="2")
+prop3, path3 = env.propose(
+    pay_tx(Sequence=3, Amount=C.xah_to_drops(Decimal("5"))))
+r_none = env.cage.evaluate(prop3, path3,
+                           pay_ctx(prop=prop3,
+                                   balance_evidence=view_b))
+env.offer_ev(r1["claim_id"], r1["tx_sha256"], sequence=1,
+             ledger_index=view_b["ledger_index"])
+r_one = env.cage.evaluate(prop3, path3,
+                          pay_ctx(prop=prop3,
+                                  balance_evidence=view_b))
+env.offer_ev(r2["claim_id"], r2["tx_sha256"], sequence=2,
+             ledger_index=view_b["ledger_index"])
+r_both = env.cage.evaluate(prop3, path3,
+                           pay_ctx(prop=prop3,
+                                   balance_evidence=view_b))
+check("F4rrr two pending offers: evidence for ONE releases "
+      "only that one — the other's commitment still counts",
+      r1["allowed"] and r2["allowed"]
+      and not r_none["allowed"] and not r_one["allowed"]
+      and r_both["allowed"] and env.signer.calls == 3)
 
 failed = [n for n, ok in PASS if not ok]
 print(f"\n{len(PASS) - len(failed)}/{len(PASS)} cage tests passed")

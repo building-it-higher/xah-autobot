@@ -117,6 +117,46 @@ is not reopened):
   asset collide to the MINIMUM value per field, in either table,
   regardless of order.
 
+Fix-round-4 design points (SOL REVISE on 1bf803b; F5, F6, F7 were
+closed and are not reopened):
+- F1: one-shot consumption is RE-CHECKED under the claim lock and
+  committed in the SAME durable write as the claim — the claims
+  document carries consumed_triggers, so claim and consumption
+  are one transaction and can never diverge. The journal intent
+  records trigger_id + trigger kind, and journal adoption commits
+  consumption with the adopted claim (an intent cleared because
+  no reservation ever happened consumes nothing). Recurring
+  triggers have their bound observation RESOLVED and verified
+  through the trusted reader for every transaction type, not
+  only OfferCreate (freshness + network/book binding here;
+  OfferCreate adds its price checks on top).
+- F2: a DURABLE OWNERSHIP FENCE replaces token comparison. Each
+  instance holds an exclusive flock on owner-<token>.lock for its
+  whole lifetime; reconciliation of a claimed/active claim must
+  prove the owner's flock is free (see _owner_is_dead for the
+  exact rule, including the pid signal). The journal intent now
+  snapshots the tracker reservation ids that pre-date it
+  (pre_existing_rids): recovery identifies the intent's
+  reservation by exact set difference — one new rid adopts, zero
+  clears, more blocks — and the claim-landed branch clears only
+  when claim id, reservation id, and the reservation's actual
+  existence in the tracker all agree. Kill abort and cleanup use
+  the same claim-id/rid/status/owner checks, and recovery and
+  release writes get the same fsync discipline as the claim path.
+- F3: the KILL marker fallback route is now a DURABLE write (temp
+  file + file fsync + atomic rename + directory fsync);
+  engage_kill reports engaged from the marker route only when
+  that durable write completed.
+- F4: aggregate owner_count crediting is REMOVED — an
+  owner-count increase alone releases nothing. A claim's reserve
+  commitment releases only on per-claim proof: (i) a trusted
+  outcome record bound to the exact claim id + tx digest with a
+  terminal result that cannot create the offer, linked to the
+  claim by record_outcome; or (ii) a trusted offer record
+  identifying the claimed offer itself (claim id + digest +
+  account + offer sequence) at a ledger index the current
+  balance view has reached.
+
 This module contains NO real signing code, NO key material handling,
 NO network access, and NO submission path. The only signer shipped
 here is StubSigner, a test double that counts calls and returns a
@@ -447,9 +487,10 @@ class Cage:
 
     Construction-time trusted interfaces (F1/F2/F3):
     - evidence_reader: object with get_trigger(trigger_id),
-      get_balance(account, ledger_index), and
-      get_quote(observation_id) methods returning record dicts (or
-      None). Records are resolved OUTSIDE the proposal path.
+      get_balance(account, ledger_index),
+      get_quote(observation_id), and get_offer(claim_id) methods
+      returning record dicts (or None). Records are resolved
+      OUTSIDE the proposal path.
     - clock: callable returning the decision time (or an object with
       a now() method). Defaults to time.time.
     - operator_verifier: callable proof -> bool (or object with
@@ -483,11 +524,19 @@ class Cage:
             if isinstance(policy, dict) else policy
         self.config = self._config_snapshot
         self.policy = self._policy_snapshot
-        # F2 (fix round 3): per-instance owner identity. Claims made
-        # by this instance carry this token; a claim in `claimed` or
-        # `active` whose token is NOT this (live) instance's belongs
-        # to a dead prior instance and is operator-reconcilable.
+        # F2: per-instance owner identity. Claims made by this
+        # instance carry this token + pid.
         self._instance_token = uuid.uuid4().hex
+        # F2 (fix round 4): DURABLE OWNERSHIP FENCE. This instance
+        # holds an exclusive flock on owner-<token>.lock for its
+        # whole lifetime (released by close() or by the OS on
+        # process death). A different instance token alone is NOT
+        # proof of death — reconciliation of claimed/active claims
+        # must prove the owner's flock is free (_owner_is_dead).
+        self.owner_path = self.data_dir / \
+            f"owner-{self._instance_token}.lock"
+        self._owner_fd = open(self.owner_path, "a+")
+        fcntl.flock(self._owner_fd, fcntl.LOCK_EX)
         self.signer = signer if signer is not None else StubSigner()
         self.evidence_reader = evidence_reader
         self.clock = clock
@@ -534,6 +583,18 @@ class Cage:
                         f"rule slot {slot} activation value {on!r} is "
                         f"not a boolean — slot denied")
 
+    def close(self):
+        """Release this instance's ownership fence (F2, fix round
+        4). Process death releases it via the OS even without
+        close(); close() is the deterministic in-process form."""
+        fd = getattr(self, "_owner_fd", None)
+        if fd is not None:
+            self._owner_fd = None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                fd.close()
+
     # ---------- trusted interface plumbing (F1/F2/F3) ----------
 
     def _now(self):
@@ -558,7 +619,7 @@ class Cage:
         if r is None:
             return None
         method = {"trigger": "get_trigger", "balance": "get_balance",
-                  "quote": "get_quote"}[kind]
+                  "quote": "get_quote", "offer": "get_offer"}[kind]
         try:
             fn = getattr(r, method, None)
             if not callable(fn):
@@ -585,27 +646,85 @@ class Cage:
             return False
         return False
 
-    def _verified_outcome(self, outcome_id):
-        """Resolve a validated outcome through the trusted outcome
-        verifier. Returns True (success), False (failure), or None
-        (unverifiable — caller-supplied verdicts are never read)."""
+    def _owner_is_dead(self, owner_token, owner_pid):
+        """Prove a claim's owner is gone (F2, fix round 4). The
+        FLOCK is decisive: a live Cage instance holds the flock on
+        owner-<token>.lock from construction until close()/death,
+        so if a fresh open can take that flock non-blocking, no
+        live instance owns the token. The exact rule:
+        - flock held -> owner ALIVE, refuse (this covers the
+          pid-alive + flock-held case: both signals agree);
+        - flock free -> owner DEAD, proceed. The recorded pid is
+          checked as a corroborating signal only: pid alive + flock
+          free means pid reuse or a same-process sibling — never a
+          live owner of THIS token, because a live owner would be
+          holding the flock — so the flock governs;
+        - no recorded owner token -> death can never be proven
+          (fail closed)."""
+        if not isinstance(owner_token, str) or not owner_token:
+            return False
+        pid_alive = False
+        if _is_int(owner_pid) and owner_pid > 0:
+            try:
+                os.kill(owner_pid, 0)
+                pid_alive = True
+            except PermissionError:
+                pid_alive = True
+            except OSError:
+                pid_alive = False
+        path = self.data_dir / f"owner-{owner_token}.lock"
+        try:
+            fd = open(path, "a+")
+        except OSError:
+            return False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return False  # flock held: owner alive
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return True  # flock free: owner dead (pid signal noted)
+        finally:
+            fd.close()
+
+    def _verified_outcome_record(self, outcome_id):
+        """Resolve the RAW verdict through the trusted outcome
+        verifier (bool, string, or dict), or None when there is no
+        verifier or it cannot resolve the id."""
         v = self.outcome_verifier
         if v is None:
             return None
         try:
             if callable(v):
-                verdict = v(outcome_id)
-            elif hasattr(v, "get_outcome"):
-                verdict = v.get_outcome(outcome_id)
-            else:
-                return None
+                return v(outcome_id)
+            if hasattr(v, "get_outcome"):
+                return v.get_outcome(outcome_id)
         except Exception:
             return None
+        return None
+
+    def _verified_outcome(self, outcome_id):
+        """Resolve a validated outcome through the trusted outcome
+        verifier. Returns True (success), False (failure), or None
+        (unverifiable — caller-supplied verdicts are never read).
+        Dict verdicts (fix round 4) map their 'result': success ->
+        True; failure / validated_failure / cancelled / rejected
+        -> False."""
+        verdict = self._verified_outcome_record(outcome_id)
         if isinstance(verdict, bool):
             return verdict
         if isinstance(verdict, str) and verdict.lower() in (
                 "success", "failure"):
             return verdict.lower() == "success"
+        if isinstance(verdict, dict):
+            result = verdict.get("result")
+            if isinstance(result, str):
+                r = result.lower()
+                if r == "success":
+                    return True
+                if r in ("failure", "validated_failure", "cancelled",
+                         "rejected"):
+                    return False
         return None
 
     # ---------- F6: one-time config / policy validation ----------
@@ -843,6 +962,23 @@ class Cage:
         os.replace(tmp, path)
         cls._fsync_dir(path.parent)
 
+    @classmethod
+    def _durable_marker_write(cls, path, obj):
+        """Durable small-file write (F3, fix round 4): temp file in
+        the same directory, file fsync, atomic rename, directory
+        fsync — the same discipline as _atomic_write_json, used
+        for the KILL marker so an `engaged` report from the marker
+        route never rests on an unsynced plain write."""
+        path = Path(path)
+        tmp = path.with_name(
+            f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:12]}")
+        with open(tmp, "w") as f:
+            f.write(json.dumps(obj))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        cls._fsync_dir(path.parent)
+
     # ---------- claim journal (F2: one durable transaction) ----------
 
     def _journal_write(self, entry):
@@ -904,7 +1040,8 @@ class Cage:
             cls._atomic_write_json(d / "state.json", {"entries": []})
             cls._atomic_write_json(
                 d / "claims.json",
-                {"schema_version": SCHEMA_VERSION, "claims": {}})
+                {"schema_version": SCHEMA_VERSION, "claims": {},
+                 "consumed_triggers": []})
             cls._atomic_write_json(
                 d / "cage_state.json",
                 {"schema_version": SCHEMA_VERSION, "failure_streak": 0,
@@ -980,8 +1117,12 @@ class Cage:
                          "— refusing"
         return st, None
 
-    def _load_claims(self):
-        """Strict claims-store load. Returns (claims_dict, error)."""
+    def _load_claims_doc(self):
+        """Strict claims-DOCUMENT load: the claims plus the
+        consumed one-shot trigger ids, which live in the SAME
+        document (F1, fix round 4) so a claim and its trigger
+        consumption are committed in one durable write and can
+        never diverge. Returns (doc, error)."""
         try:
             raw = self.claims_path.read_text()
         except FileNotFoundError:
@@ -997,6 +1138,12 @@ class Cage:
                 doc.get("schema_version") != SCHEMA_VERSION or \
                 not isinstance(doc.get("claims"), dict):
             return None, "claims file has an invalid schema — refusing"
+        consumed = doc.get("consumed_triggers")
+        if consumed is not None and (
+                not isinstance(consumed, list)
+                or not all(isinstance(t, str) for t in consumed)):
+            return None, "claims file consumed_triggers is " \
+                         "malformed — refusing"
         for digest, claim in doc["claims"].items():
             if not (isinstance(digest, str) and len(digest) == 64):
                 return None, "claims file has a malformed digest key " \
@@ -1044,17 +1191,57 @@ class Cage:
                 return None, "claims file claim has a malformed " \
                              "owner pid — refusing"
             for opt in ("handoff_token", "signature", "rule_slot",
-                        "owner_token"):
+                        "owner_token", "trigger_id"):
                 if claim.get(opt) is not None and \
                         not isinstance(claim.get(opt), str):
                     return None, f"claims file claim has a malformed " \
                                  f"{opt} — refusing"
+            if claim.get("reserve_released_by") is not None and \
+                    not isinstance(claim.get("reserve_released_by"),
+                                   dict):
+                return None, "claims file claim has a malformed " \
+                             "reserve release record — refusing"
+        return doc, None
+
+    def _load_claims(self):
+        """Strict claims-store load. Returns (claims_dict, error)."""
+        doc, err = self._load_claims_doc()
+        if err:
+            return None, err
         return doc["claims"], None
 
-    def _save_claims(self, claims):
+    def _save_claims(self, claims, consumed=None):
+        """Persist the claims document. consumed_triggers lives in
+        the SAME document (F1, fix round 4): a claim and its
+        one-shot trigger consumption are one durable write. When
+        consumed is None, the on-disk list is preserved (callers
+        hold the cage lock, so the read-modify-write is safe)."""
+        if consumed is None:
+            doc, err = self._load_claims_doc()
+            consumed = []
+            if not err and isinstance(doc.get("consumed_triggers"),
+                                      list):
+                consumed = list(doc["consumed_triggers"])
         self._atomic_write_json(
             self.claims_path,
-            {"schema_version": SCHEMA_VERSION, "claims": claims})
+            {"schema_version": SCHEMA_VERSION, "claims": claims,
+             "consumed_triggers": list(consumed)})
+
+    def _consumed_triggers(self):
+        """Consumed one-shot trigger ids (F1, fix round 4): the
+        authoritative record is the claims document (written with
+        the claim); the legacy cage-state list (fix round 3) is
+        honored as a union for state written by older code."""
+        out = set()
+        doc, err = self._load_claims_doc()
+        if not err and isinstance(doc.get("consumed_triggers"),
+                                  list):
+            out.update(doc["consumed_triggers"])
+        st, serr = self._load_cage_state()
+        if not serr and isinstance(st.get("consumed_triggers"),
+                                   list):
+            out.update(st["consumed_triggers"])
+        return out
 
     def _validate_spend_ledger(self):
         """Strict cage-side validation of the inherited tracker's
@@ -1143,12 +1330,15 @@ class Cage:
         actually persisted. If both fail, this raises OSError and
         records kill_failed; it never emits kill_engaged."""
         persisted = False
+        marker = {"reason": reason, "ts": int(time.time())}
         try:
             with self._locked():
                 st, err = self._load_cage_state()
                 try:
-                    self.kill_path.write_text(json.dumps(
-                        {"reason": reason, "ts": int(time.time())}))
+                    # F3 (fix round 4): the marker route is a
+                    # DURABLE write (fsync + rename + dir fsync);
+                    # only its completion counts as evidence.
+                    self._durable_marker_write(self.kill_path, marker)
                     persisted = True
                 except OSError:
                     pass  # the state flag route may still engage it
@@ -1162,8 +1352,7 @@ class Cage:
                         pass
         except OSError:
             try:
-                self.kill_path.write_text(json.dumps(
-                    {"reason": reason, "ts": int(time.time())}))
+                self._durable_marker_write(self.kill_path, marker)
                 persisted = True
             except OSError:
                 pass
@@ -1192,12 +1381,16 @@ class Cage:
         caller-supplied verdict is never accepted. Serialized under
         the cage lock; repeat outcome_ids are deduplicated; a
         failure increments the streak and, at the trip threshold,
-        sets killed in the SAME durable update. Returns the
-        resulting cage state; raises ValueError when the outcome is
-        unverifiable or state is unusable."""
+        sets killed in the SAME durable update. A dict verdict
+        bound to a claim (claim_id + tx_sha256) with a terminal
+        no-offer result also releases that claim's reserve
+        commitment (F4, fix round 4). Returns the resulting cage
+        state; raises ValueError when the outcome is unverifiable,
+        its claim binding mismatches, or state is unusable."""
         if not isinstance(outcome_id, str) or not outcome_id:
             raise ValueError("record_outcome requires an outcome_id "
                              "(tx identity) — refusing")
+        record = self._verified_outcome_record(outcome_id)
         success = self._verified_outcome(outcome_id)
         if success is None:
             raise ValueError(
@@ -1212,6 +1405,42 @@ class Cage:
                 raise ValueError(err)
             if outcome_id in st["outcomes"]:
                 return dict(st)  # duplicate outcome: counted once (F3)
+            # F4 (fix round 4): a dict verdict may be BOUND to one
+            # claim (claim_id + tx_sha256). The binding is verified
+            # against the claims store BEFORE anything is recorded;
+            # a terminal result that cannot create the offer
+            # (validated_failure / cancelled / rejected) releases
+            # THAT claim's reserve commitment, recorded on the
+            # claim itself. A success never releases via this path
+            # (a created offer is released by offer evidence).
+            claims = None
+            claims_dirty = False
+            if isinstance(record, dict) and (
+                    "claim_id" in record or "tx_sha256" in record):
+                cid = record.get("claim_id")
+                dig = record.get("tx_sha256")
+                claims, cerr = self._load_claims()
+                if cerr:
+                    raise ValueError(cerr)
+                claim = claims.get(dig) if isinstance(dig, str) \
+                    else None
+                if claim is None or not isinstance(cid, str) or \
+                        claim["claim_id"] != cid:
+                    raise ValueError(
+                        "outcome claim binding does not match a "
+                        "cage claim — refusing (F4)")
+                result = record.get("result")
+                result = result.lower() if isinstance(result, str) \
+                    else ""
+                if result in ("validated_failure", "cancelled",
+                              "rejected") and \
+                        _dec(claim["offer_reserve_increase"]) > 0 and \
+                        not isinstance(
+                            claim.get("reserve_released_by"), dict):
+                    claim["reserve_released_by"] = {
+                        "kind": "outcome", "outcome_id": outcome_id,
+                        "result": result}
+                    claims_dirty = True
             st["outcomes"].append(outcome_id)
             if success:
                 st["failure_streak"] = 0
@@ -1224,11 +1453,14 @@ class Cage:
                         f"validated-failure streak "
                         f"{st['failure_streak']} >= {trip}")
             self._atomic_write_json(self.state_path, st)
+            if claims_dirty:
+                self._save_claims(claims)
             if st.get("killed") and not success:
                 try:
-                    self.kill_path.write_text(json.dumps(
+                    self._durable_marker_write(
+                        self.kill_path,
                         {"reason": st.get("kill_reason"),
-                         "ts": int(time.time())}))
+                         "ts": int(time.time())})
                 except OSError:
                     pass
         self._audit({"event": "outcome",
@@ -1243,16 +1475,18 @@ class Cage:
     def reconcile_claim(self, digest, action, proof=None, rid=None,
                         claim_id=None):
         """Operator reconciliation of an UNRESOLVED claim (F2), or
-        of a `claimed`/`active` claim whose owner is provably dead
-        (fix round 3): the caller holds the cage lock while checking,
-        so no live owner can hold it concurrently, and the claim's
-        recorded owner token must NOT be this live instance's token.
-        A claim owned by THIS instance in `claimed`/`active` still
-        refuses — its signer handoff is live or imminent. Authority
-        comes only from the construction-time operator verifier (a
-        boolean proof denies); the call must bind the exact claim
-        id AND reservation id. action is 'complete' or 'release'.
-        Returns True when the claim was updated."""
+        of a `claimed`/`active` claim whose owner is PROVABLY dead
+        (fix round 4): a different instance token is not proof of
+        death — the owner's ownership flock must be free
+        (_owner_is_dead), which fences the claim across BOTH
+        unlocked intervals of a live owner's operation (before the
+        handoff and after the signer returns), not just while the
+        owner holds the cage lock. A claim owned by THIS instance
+        in `claimed`/`active` refuses — its signer handoff is live
+        or imminent. Authority comes only from the construction-
+        time operator verifier (a boolean proof denies); the call
+        must bind the exact claim id AND reservation id. action is
+        'complete' or 'release'. Returns True when updated."""
         if action not in ("complete", "release"):
             return False
         if not self._operator_ok(proof):
@@ -1270,14 +1504,23 @@ class Cage:
             elif claim["status"] in ("claimed", "active"):
                 if claim.get("owner_token") == self._instance_token:
                     return False  # owned by THIS live instance: fenced
-                # owner token belongs to a dead prior instance (the
-                # lock is held here, so no live owner can hold it)
+                # F2 (fix round 4): the owner must be PROVABLY
+                # dead — its ownership flock free. A live second
+                # instance is refused even at the owner's unlocked
+                # boundaries.
+                if not self._owner_is_dead(claim.get("owner_token"),
+                                           claim.get("owner_pid")):
+                    return False  # owner alive or death unprovable
             else:
                 return False  # settled claims refuse
             if claim["rid"] != rid or claim["claim_id"] != claim_id:
                 return False
             if action == "release":
-                self._release_reservation_entries(claim["rid"], digest)
+                try:
+                    self._release_reservation_entries(
+                        claim["rid"], digest)
+                except OSError:
+                    return False  # persistence failure: no release
                 claim["status"] = "released"
             else:
                 claim["status"] = "completed"
@@ -1291,27 +1534,43 @@ class Cage:
         """Remove a reservation's tracker entries. The inherited
         release_reservation only removes entries NOT yet bound to a
         tx hash; the cage binds the digest at claim time, so bound
-        entries are removed by digest as well (fix round 3)."""
+        entries are removed by digest as well (fix round 3). After
+        the inherited removals the cage fsyncs the tracker state
+        file + directory itself (F2, fix round 4): a sync error
+        raises as a persistence failure."""
         self.tracker.release_reservation(rid)
         if isinstance(digest, str) and digest:
             self.tracker.release_tx(digest)
+        self._fsync_path(self.data_dir / "state.json")
 
     def _recover_journal_locked(self, auto):
         """Idempotent recovery of a leftover claim journal at each
-        write boundary (F2, fix round 3). Caller holds the cage
-        lock. Returns 'none', 'cleared', 'adopted', or 'blocked':
+        write boundary (F2). Caller holds the cage lock. Returns
+        'none', 'cleared', 'adopted', or 'blocked':
 
         - a claim already exists for the journal's digest: the
           claim write landed and only journal cleanup was
-          interrupted — clear the journal and NEVER release the
-          reservation (its claim is still live) -> 'cleared'
-        - no claim, but a pending tracker reservation is bound to
-          the journal's digest (or names its rid): the reservation
-          landed and the claim write did not — ADOPT it as an
-          `unresolved` claim bound to that rid, operator-
-          reconcilable -> 'adopted'
-        - no claim and no matching reservation: the reservation
-          never happened — clear the journal safely -> 'cleared'
+          interrupted. Fix round 4: the journal is cleared ONLY
+          when journal and claim agree exactly — same claim id,
+          same reservation id (when the journal carries one) — AND
+          the reservation actually exists in the tracker. Digest
+          presence alone never clears. The reservation is NEVER
+          released here (its claim is still live) -> 'cleared',
+          else 'blocked'.
+        - no claim: identify the reservation the intent made. If
+          the journal carries the tracker rid, that exact rid must
+          be pending, else 'blocked'. Otherwise, when the journal
+          carries its pre_existing_rids snapshot (fix round 4),
+          take the set difference of pending rids against the
+          snapshot, excluding rids owned by existing claims:
+          exactly one new rid -> it is this intent's reservation;
+          zero -> the reservation never happened -> 'cleared';
+          more than one -> 'blocked', never guess. Legacy journals
+          (no snapshot) fall back to a digest-bound match. An
+          identified reservation is ADOPTED as an `unresolved`
+          claim bound to that rid, with the intent's one-shot
+          trigger consumption committed in the same claims write
+          (F1) -> 'adopted'.
         - anything unidentifiable (including, for automatic
           recovery, a legacy journal with no intent id): 'blocked'.
 
@@ -1326,35 +1585,73 @@ class Cage:
                          and journal["intent_id"]):
             return "blocked"
         digest = journal.get("tx_sha256")
-        claims, err = self._load_claims()
+        doc, err = self._load_claims_doc()
         if err:
             return "blocked"
-        if isinstance(digest, str) and digest in claims:
-            self._journal_clear()
-            return "cleared"
+        claims = doc["claims"]
         entries, lerr = self._validate_spend_ledger()
         if lerr:
             return "blocked"
-        rid = journal.get("rid")
-        match = None
-        for e in entries:
-            if e.get("status") != "pending":
-                continue
-            if (isinstance(rid, str) and rid and e["rid"] == rid) or \
-                    (isinstance(digest, str)
-                     and e.get("tx_hash") == digest):
-                match = e
-                break
-        if match is None:
+        jrid = journal.get("rid")
+        if isinstance(digest, str) and digest in claims:
+            claim = claims[digest]
+            if journal.get("claim_id") not in (None,
+                                               claim["claim_id"]):
+                return "blocked"
+            if isinstance(jrid, str) and jrid and \
+                    jrid != claim["rid"]:
+                return "blocked"
+            if not any(e["rid"] == claim["rid"] for e in entries):
+                return "blocked"
             self._journal_clear()
             return "cleared"
         if not (isinstance(digest, str) and len(digest) == 64):
+            return "blocked"
+        match_rid = None
+        if isinstance(jrid, str) and jrid:
+            # The journal names its reservation: only that exact
+            # rid is acceptable, and it must still be pending.
+            if any(e["rid"] == jrid and e.get("status") == "pending"
+                   for e in entries):
+                match_rid = jrid
+            else:
+                return "blocked"
+        elif isinstance(journal.get("pre_existing_rids"), list):
+            pre = {r for r in journal["pre_existing_rids"]
+                   if isinstance(r, str)}
+            claim_rids = {c["rid"] for c in claims.values()}
+            current = {e["rid"] for e in entries
+                       if e.get("status") == "pending"}
+            candidates = current - pre - claim_rids
+            if len(candidates) > 1:
+                return "blocked"
+            if len(candidates) == 1:
+                match_rid = next(iter(candidates))
+        else:
+            for e in entries:
+                if e.get("status") == "pending" and \
+                        e.get("tx_hash") == digest:
+                    match_rid = e["rid"]
+                    break
+        if match_rid is None:
+            self._journal_clear()
+            return "cleared"
+        # Adopt: bind the reservation to the digest in the tracker
+        # (with the cage-side fsync discipline), then create the
+        # unresolved claim — committing the intent's one-shot
+        # trigger consumption in the SAME claims write, so claim
+        # and consumption can never disagree (F1).
+        try:
+            self.tracker.bind_reservation(
+                match_rid, digest, journal.get("last_ledger"))
+            self._fsync_path(self.data_dir / "state.json")
+        except Exception:
             return "blocked"
         ts = journal.get("ts")
         claims[digest] = {
             "status": "unresolved",
             "claim_id": journal.get("claim_id") or uuid.uuid4().hex,
-            "rid": match["rid"],
+            "rid": match_rid,
             "ts": ts if _is_time(ts) else int(time.time()),
             "rule_slot": journal.get("rule_slot"),
             "spends": journal.get("spends")
@@ -1367,8 +1664,17 @@ class Cage:
             "offer_objects": journal.get("offer_objects", 0),
             "owner_token": journal.get("owner_token"),
             "owner_pid": journal.get("owner_pid"),
+            "trigger_id": journal.get("trigger_id"),
             "handoff_token": None, "signature": None}
-        self._save_claims(claims)
+        consumed = None
+        if journal.get("trigger_kind") == "one_shot" and \
+                isinstance(journal.get("trigger_id"), str) and \
+                journal["trigger_id"]:
+            cur = doc.get("consumed_triggers")
+            consumed = list(cur) if isinstance(cur, list) else []
+            if journal["trigger_id"] not in consumed:
+                consumed.append(journal["trigger_id"])
+        self._save_claims(claims, consumed=consumed)
         self._journal_clear()
         return "adopted"
 
@@ -1426,7 +1732,9 @@ class Cage:
                 claim = claims.get(digest)
                 if claim is None or claim["claim_id"] != claim_id or \
                         claim["rid"] != rid or \
-                        claim["status"] != from_status:
+                        claim["status"] != from_status or \
+                        claim.get("owner_token") != \
+                        self._instance_token:
                     return False
                 self._release_reservation_entries(rid, digest)
                 claim["status"] = "released"
@@ -1860,17 +2168,63 @@ class Cage:
                                            entries2, claims)
             if denials:
                 return
+            # F1 (fix round 4): one-shot consumption is RE-CHECKED
+            # under the claim lock. An overlapping evaluation that
+            # passed the unlocked check in _resolve_trigger still
+            # denies here if another attempt has since consumed the
+            # trigger — even if that attempt's claim was later
+            # released (e.g. after a pre-result signer failure).
+            # The consumption list computed here is committed in
+            # the SAME claims-document write as the claim below.
+            trigger_id = context.get("trigger_id")
+            one_shot = trigger is not None and \
+                trigger.get("kind") == "one_shot"
+            consumed_list = None
+            if one_shot:
+                claims_doc, derr = self._load_claims_doc()
+                if derr:
+                    denials.append(derr)
+                    return
+                cur = []
+                if isinstance(claims_doc.get("consumed_triggers"),
+                              list):
+                    cur = list(claims_doc["consumed_triggers"])
+                if isinstance(state2.get("consumed_triggers"),
+                              list):
+                    for t in state2["consumed_triggers"]:
+                        if t not in cur:
+                            cur.append(t)
+                if trigger_id in cur:
+                    denials.append(
+                        "one-shot trigger was already consumed by "
+                        "an overlapping evaluation — refusing (F1)")
+                    return
+                consumed_list = cur + [trigger_id]
             # journal intent FIRST (durable), then reservation, then
             # the claim — one transaction (F2). Fix round 3: the
             # FIRST durable write already carries a cage-generated
             # intent id AND the tx digest, so an interruption at ANY
             # later boundary leaves a journal that can identify (or
-            # adopt) the reservation by digest.
+            # adopt) the reservation by digest. Fix round 4: the
+            # intent also carries the trigger id + kind (recovery
+            # keeps claim/consumption agreement, F1) and a snapshot
+            # of the reservation ids that pre-date it
+            # (pre_existing_rids), so recovery can identify the
+            # reservation this intent made by exact set difference
+            # even though the tracker row carries neither the
+            # intent id nor (yet) the digest (F2).
             intent_id = uuid.uuid4().hex
             intent = {
                 "status": "intent", "intent_id": intent_id,
                 "tx_sha256": digest, "claim_id": claim_id,
                 "rid": None, "rule_slot": slot,
+                "trigger_id": trigger_id,
+                "trigger_kind": trigger.get("kind")
+                if trigger is not None else None,
+                "pre_existing_rids": sorted(
+                    {e["rid"] for e in entries2
+                     if e.get("status") == "pending"}),
+                "last_ledger": tx.get("LastLedgerSequence"),
                 "spends": {k: str(v) for k, v in spends.items()},
                 "offer_reserve_increase": str(offer_inc),
                 "balance_ledger_index": balance_ev["ledger_index"],
@@ -1926,19 +2280,13 @@ class Cage:
                         1 if ttype == "OfferCreate" else 0,
                     "owner_token": self._instance_token,
                     "owner_pid": os.getpid(),
+                    "trigger_id": trigger_id,
                     "handoff_token": None, "signature": None}
-                self._save_claims(claims)
-                # F1: a one-shot trigger is CONSUMED by this claim,
-                # in the same transaction.
-                if trigger is not None and \
-                        trigger.get("kind") == "one_shot":
-                    consumed = list(
-                        state2.get("consumed_triggers") or [])
-                    tid = context.get("trigger_id")
-                    if tid not in consumed:
-                        consumed.append(tid)
-                    state2["consumed_triggers"] = consumed
-                    self._atomic_write_json(self.state_path, state2)
+                # F1 (fix round 4): a one-shot trigger's consumption
+                # is committed in the SAME durable write as the
+                # claim — the claims document carries both, so claim
+                # and consumption can never diverge across a crash.
+                self._save_claims(claims, consumed=consumed_list)
                 self._journal_clear()
             except Exception as e:
                 # The journal (with intent id, digest, and rid)
@@ -2009,12 +2357,30 @@ class Cage:
                     "proposal snapshot no longer matches the claimed "
                     "digest — refusing (F1)")
             if denials:
-                # still inside the lock: release inline
+                # Still inside the lock: release inline — but ONLY
+                # the attempt that is still the aborting one (F2,
+                # fix round 4): exact claim id + reservation id +
+                # status + owner token must all match this
+                # evaluation's claim, never a release by digest
+                # alone.
                 claims, cerr = self._load_claims()
                 if not cerr and digest in claims:
-                    self._release_reservation_entries(rid, digest)
-                    claims[digest]["status"] = "released"
-                    self._save_claims(claims)
+                    c = claims[digest]
+                    if c["claim_id"] == claim_id and \
+                            c["rid"] == rid and \
+                            c["status"] == "claimed" and \
+                            c.get("owner_token") == \
+                            self._instance_token:
+                        try:
+                            self._release_reservation_entries(
+                                rid, digest)
+                            c["status"] = "released"
+                            self._save_claims(claims)
+                        except OSError:
+                            result["retained_for_reconciliation"] \
+                                = True
+                    else:
+                        result["retained_for_reconciliation"] = True
                 result["rid"] = None
                 return
             moved = self._transition_claim(
@@ -2038,12 +2404,17 @@ class Cage:
                 if not cerr and digest in claims and \
                         claims[digest]["claim_id"] == claim_id and \
                         claims[digest]["rid"] == rid and \
-                        claims[digest]["status"] == "active":
-                    self._release_reservation_entries(rid, digest)
-                    claims[digest]["status"] = "released"
-                    claims[digest]["handoff_token"] = None
-                    self._save_claims(claims)
-                    released = True
+                        claims[digest]["status"] == "active" and \
+                        claims[digest].get("owner_token") == \
+                        self._instance_token:
+                    try:
+                        self._release_reservation_entries(rid, digest)
+                        claims[digest]["status"] = "released"
+                        claims[digest]["handoff_token"] = None
+                        self._save_claims(claims)
+                        released = True
+                    except OSError:
+                        released = False
                 result["rid"] = None
                 if not released:
                     result["retained_for_reconciliation"] = True
@@ -2146,7 +2517,12 @@ class Cage:
         digest (and is consumed by a successful claim); kind
         'recurring' binds the specific evidence observation for
         this decision. A record lacking these fields denies.
-        Denials are appended to result; returns the record or None."""
+        Fix round 4: a recurring trigger's bound observation is
+        resolved and verified for every transaction type, and
+        one-shot consumption is read from the claims document
+        (where it is committed with the claim) and re-checked
+        under the claim lock. Denials are appended to result;
+        returns the record or None."""
         denials = result["denials"]
         tid = context.get("trigger_id")
         if not isinstance(tid, str) or not tid:
@@ -2199,7 +2575,7 @@ class Cage:
             if serr:
                 denials.append(serr)
                 return None
-            if tid in (st.get("consumed_triggers") or []):
+            if tid in self._consumed_triggers():
                 denials.append(
                     "one-shot trigger has already been consumed "
                     "— refusing (F1)")
@@ -2214,6 +2590,17 @@ class Cage:
                 denials.append(
                     "recurring trigger is not bound to this "
                     "decision's evidence observation — refusing (F1)")
+                return None
+            # F1 (fix round 4): the bound observation is RESOLVED
+            # and verified through the trusted reader for EVERY
+            # recurring use, not only OfferCreate — identity,
+            # source, network, configured book, and freshness
+            # against the trusted clock. OfferCreate adds its
+            # price checks on top in _offer_checks.
+            _q, qdenials = self._resolve_quote_record(bound_obs,
+                                                      now)
+            if qdenials:
+                denials += qdenials
                 return None
         else:
             denials.append(
@@ -2270,15 +2657,66 @@ class Cage:
         if balance < 0 or reserve < 0:
             return None, "balance record values must be " \
                          "non-negative — refusing (F4)"
-        # F4 (fix round 3): the record must abstract the account
-        # root's owner count — it is the reflection evidence for
-        # pending offer reserves. No owner count, no floor check.
+        # F4 (fix round 4): owner_count is accepted and recorded
+        # on claims as metadata, but it is NEVER used to release a
+        # reserve commitment — aggregate counts do not identify an
+        # offer (fix round 3's reflection rule is removed). It is
+        # optional; when present it must be well-formed.
         owner_count = rec.get("owner_count")
-        if not _is_int(owner_count) or owner_count < 0:
-            return None, "balance record owner_count is missing or " \
-                         "not a non-negative integer — refusing (F4)"
+        if owner_count is not None and (
+                not _is_int(owner_count) or owner_count < 0):
+            return None, "balance record owner_count is not a " \
+                         "non-negative integer — refusing (F4)"
         return {"balance": balance, "reserve": reserve,
                 "ledger_index": idx, "owner_count": owner_count}, None
+
+    def _resolve_quote_record(self, oid, now):
+        """Resolve + base-validate a quote record through the
+        trusted reader (F1): identity, source, network, the
+        configured book, and freshness against the trusted clock.
+        Returns (record, denials); the record is None when any
+        base check fails. Price semantics stay with the caller
+        (OfferCreate only) — this base validation is what a
+        recurring trigger's bound observation gets for EVERY
+        transaction type (fix round 4)."""
+        denials = []
+        if not isinstance(oid, str) or not oid:
+            return None, ["no quote reference — refusing (F1)"]
+        quote = self._reader_fetch("quote", oid)
+        if quote is None:
+            return None, ["quote record is not resolvable by the "
+                          "trusted evidence reader — refusing (F1)"]
+        if quote.get("observation_id") != oid:
+            denials.append("quote record id does not match the "
+                           "reference — refusing (F1)")
+        if not isinstance(quote.get("source"), str) or \
+                not quote["source"]:
+            denials.append("quote record has no source "
+                           "— refusing (F1)")
+        if quote.get("network") != TESTNET:
+            denials.append("quote record network is not "
+                           "xahau-testnet — refusing (F1)")
+        direction = self.config.get("direction") or {}
+        if quote.get("spend_asset") != direction.get("spend_asset") \
+                or quote.get("accumulate_asset") != \
+                direction.get("accumulate_asset"):
+            denials.append("quote record asset pair does not match "
+                           "the configured book — refusing (F1)")
+        qts = quote.get("timestamp")
+        if not _is_time(qts):
+            denials.append("quote record timestamp is not a finite "
+                           "number — refusing (F5)")
+            return None, denials
+        max_age = int(self.config["quote_max_age_seconds"])
+        age = now - float(qts)
+        if age < 0 or age > max_age:
+            denials.append(
+                f"quote record is stale ({int(age)}s old, max "
+                f"{max_age}s) — refusing")
+            return None, denials
+        if denials:
+            return None, denials
+        return quote, denials
 
     # ---------- venue rule (check 10, F1/F5) ----------
 
@@ -2319,24 +2757,10 @@ class Cage:
             denials.append("no quote reference in context — refusing "
                            "(F1)")
             return denials
-        quote = self._reader_fetch("quote", oid)
+        quote, qdenials = self._resolve_quote_record(oid, now)
+        denials += qdenials
         if quote is None:
-            denials.append("quote record is not resolvable by the "
-                           "trusted evidence reader — refusing (F1)")
             return denials
-        if quote.get("observation_id") != oid:
-            denials.append("quote record id does not match the "
-                           "reference — refusing (F1)")
-        if not isinstance(quote.get("source"), str) or \
-                not quote["source"]:
-            denials.append("quote record has no source — refusing (F1)")
-        if quote.get("network") != TESTNET:
-            denials.append("quote record network is not "
-                           "xahau-testnet — refusing (F1)")
-        if quote.get("spend_asset") != spend_asset or \
-                quote.get("accumulate_asset") != accum_asset:
-            denials.append("quote record asset pair does not match "
-                           "the configured book — refusing (F1)")
         raw_price = quote.get("price")
         if isinstance(raw_price, bool) or not isinstance(
                 raw_price, (str, int, Decimal)):
@@ -2347,18 +2771,8 @@ class Cage:
         if qprice is None or qprice <= 0:
             denials.append("quote record price is invalid — refusing")
             return denials
-        qts = quote.get("timestamp")
-        if not _is_time(qts):
-            denials.append("quote record timestamp is not a finite "
-                           "number — refusing (F5)")
-            return denials
-        max_age = int(self.config["quote_max_age_seconds"])
-        age = now - float(qts)
-        if age < 0 or age > max_age:
-            denials.append(
-                f"quote record is stale ({int(age)}s old, max "
-                f"{max_age}s) — refusing")
-            return denials
+        # (timestamp + freshness were validated by
+        # _resolve_quote_record above)
         # F5: EXACT price comparison — cross-multiplied Fractions
         # built from the decimal strings; no division, no rounding.
         # Offer price (spend per accumulate) = gets / pays; it must
@@ -2394,44 +2808,72 @@ class Cage:
                 f"— refusing (F5)")
         return denials
 
+    def _reserve_released(self, claim, digest, balance_ev):
+        """Per-claim reserve release evidence (F4, fix round 4).
+        Aggregate owner_count crediting is REMOVED: an owner-count
+        increase alone releases NOTHING, and one claim's evidence
+        never credits another claim. A claim's commitment is
+        released only by proof bound to THAT claim:
+        (i) a trusted outcome record bound to the exact claim id +
+        tx digest with a terminal result that cannot create the
+        offer (validated_failure / cancelled / rejected), linked
+        to the claim by record_outcome and persisted on it as
+        reserve_released_by; or
+        (ii) a trusted offer record identifying the claimed offer
+        itself — claim id + tx digest + bot account + the offer's
+        ledger sequence — at a ledger index the current balance
+        view has reached: the offer exists, so its reserve is part
+        of the reserve the view already reports, and the potential
+        increase is not added again for this claim (only this
+        claim)."""
+        if isinstance(claim.get("reserve_released_by"), dict):
+            return True
+        claim_id = claim.get("claim_id")
+        if not isinstance(claim_id, str) or not claim_id:
+            return False
+        rec = self._reader_fetch("offer", claim_id)
+        if rec is None:
+            return False
+        if rec.get("claim_id") != claim_id:
+            return False
+        if rec.get("tx_sha256") != digest:
+            return False
+        if rec.get("account") != self.config.get("bot_account"):
+            return False
+        if not _is_int(rec.get("sequence")) or rec["sequence"] < 0:
+            return False
+        oli = rec.get("ledger_index")
+        if not _is_int(oli) or oli > balance_ev["ledger_index"]:
+            return False
+        return True
+
     # ---------- balance floor (check 11, F4) ----------
 
     def _floor_denials(self, tx, spends, balance_ev, entries, claims):
         """Balance floor for EVERY tx (F4): the fee counts, pending
         spend commitments count, and the owner-reserve increases of
         ALL outstanding claims (this tx's own included) count until
-        VALIDATED EVIDENCE establishes reflection or safe release
-        (fix round 3): a newer ledger index alone never drops a
-        commitment — the view must show an owner_count at least the
-        claim's owner_count_at_decision plus its offer objects, at
-        a ledger index after the claim's decision index — or the
-        claim must be resolved. This holds while a claim is active
-        or unresolved exactly as when it is claimed or completed."""
+        PER-CLAIM evidence releases them (fix round 4,
+        _reserve_released): a trusted outcome bound to the claim
+        with a terminal no-offer result, or trusted ledger evidence
+        identifying the claimed offer itself. A newer ledger index
+        or an aggregate owner_count increase alone NEVER drops a
+        commitment. This holds while a claim is active or
+        unresolved exactly as when it is claimed or completed."""
         if spends is None:
             return ["spends unavailable for balance check — refusing"]
         debit = spends.get("XAH", Decimal(0))
         committed = self._pending_xah_commitments(entries)
-        view_index = balance_ev["ledger_index"]
-        view_owner_count = balance_ev.get("owner_count")
         prior_reserves = Decimal(0)
-        for claim in claims.values():
+        for digest, claim in claims.items():
             if claim["status"] in ("claimed", "active", "unresolved",
                                    "completed"):
                 inc = _dec(claim["offer_reserve_increase"])
                 if inc == 0:
                     continue
-                bli = claim.get("balance_ledger_index")
-                oc = claim.get("owner_count_at_decision")
-                objects = claim.get("offer_objects")
-                if not _is_int(objects):
-                    objects = 1  # legacy claim: assume one object
-                reflected = (
-                    bli is not None and _is_int(oc)
-                    and _is_int(view_owner_count)
-                    and view_index > bli
-                    and view_owner_count >= oc + objects)
-                if not reflected:
-                    prior_reserves += inc
+                if self._reserve_released(claim, digest, balance_ev):
+                    continue
+                prior_reserves += inc
         own_inc = OFFER_OBJECT_RESERVE_XAH if \
             tx.get("TransactionType") == "OfferCreate" else Decimal(0)
         post_reserve = balance_ev["reserve"] + prior_reserves + own_inc
