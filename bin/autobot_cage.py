@@ -1279,7 +1279,8 @@ class Cage:
                 d / "cage_state.json",
                 {"schema_version": SCHEMA_VERSION, "failure_streak": 0,
                  "killed": False, "kill_reason": None, "outcomes": [],
-                 "applied_outcomes": [], "consumed_triggers": []})
+                 "applied_outcomes": [], "consumed_triggers": [],
+                 "outcome_seq": 0})
             marker = {"schema_version": SCHEMA_VERSION,
                       "bot_account": bot_account, "network": network,
                       "initialized_at": int(time.time())}
@@ -1354,6 +1355,17 @@ class Cage:
                 or not all(isinstance(t, str) for t in consumed)):
             return None, "cage state consumed_triggers is malformed " \
                          "— refusing"
+        # outcome_seq (F4, fix round 8): the count of outcomes
+        # applied to this state — the ordering clock for outcome
+        # replay. A state written before fix round 8 has no field;
+        # normalize it to 0 (no sequenced outcomes) rather than
+        # refusing. A present-but-malformed value refuses.
+        seq = st.get("outcome_seq")
+        if seq is None:
+            st["outcome_seq"] = 0
+        elif not _is_int(seq) or seq < 0:
+            return None, "cage state outcome_seq is not a " \
+                         "non-negative integer — refusing"
         return st, None
 
     def _load_claims_doc(self):
@@ -1700,7 +1712,12 @@ class Cage:
         release decision, and the ABSOLUTE post-outcome values
         streak_after (non-negative int), kill_after (bool), and
         kill_reason_after (string or None). Absolute values make
-        replay idempotent."""
+        replay idempotent. Fix round 8 adds base_seq (a
+        non-negative int): the state's outcome_seq at journal
+        time — the count of outcomes applied BEFORE this one —
+        which orders this intent against the state it replays
+        over. An intent without a valid base_seq is refused
+        (fail closed)."""
         if not isinstance(intent, dict) or \
                 intent.get("status") != "intent" or \
                 intent.get("kind") != "outcome":
@@ -1727,6 +1744,9 @@ class Cage:
         if not _is_int(intent.get("streak_after")) or \
                 intent["streak_after"] < 0:
             return False
+        if not _is_int(intent.get("base_seq")) or \
+                intent["base_seq"] < 0:
+            return False
         reason = intent.get("kill_reason_after")
         if reason is not None and not isinstance(reason, str):
             return False
@@ -1746,10 +1766,28 @@ class Cage:
         uses the intent's absolute post-outcome values: the
         intent was computed from the state loaded under this
         same lock hold, so nothing newer exists. RECOVERY
-        (replay=True) is monotonic instead (F4, fix round 7):
-        the intent may be older than the current state, so
-        replay never clears a kill engaged after the intent was
-        journaled and never regresses the streak."""
+        (replay=True) treats the two state effects differently
+        (F4, fix rounds 7-8):
+        - KILL is monotonic (fix round 7): replay never clears
+          a kill engaged after the intent was journaled, and
+          never replaces its reason.
+        - The STREAK is ordered by outcome_seq (fix round 8):
+          the state carries outcome_seq, the count of outcomes
+          applied, and each intent carries base_seq, the
+          outcome_seq at journal time. When the state's
+          outcome_seq still equals the intent's base_seq, no
+          newer outcome has been applied since journaling, so
+          the intent's streak_after applies ABSOLUTELY — in
+          particular a journaled SUCCESS resets the streak to
+          0, exactly as its immediate apply would have (round 7
+          took max() here and permanently lost an interrupted
+          success's reset). When outcome_seq has moved past
+          base_seq, a genuinely newer outcome is the latest
+          word on the streak: a stale success reset is NOT
+          applied, a failure keeps the round-7 max rule, and
+          the ordering anomaly is written to the audit log.
+        Either way the outcome is marked applied and outcome_seq
+        increments exactly once, in the same state write."""
         if not self._valid_outcome_intent(intent):
             return "blocked", None
         oid = intent["outcome_id"]
@@ -1790,21 +1828,18 @@ class Cage:
         applied = set(st.get("outcomes") or [])
         applied.update(st.get("applied_outcomes") or [])
         if oid not in applied:
+            cur_seq = st.get("outcome_seq")
+            cur_seq = cur_seq if _is_int(cur_seq) else 0
             if replay:
                 # F4 (fix round 7): recovery replay is MONOTONIC
-                # for the kill flag and the failure streak. The
-                # intent's absolute values describe the state at
-                # journal time; a kill engaged AFTER the intent
-                # was journaled (e.g. a manual kill persisted
-                # through the state-file fallback while this
-                # intent sat pending) is NEWER than the intent
-                # and must survive replay verbatim — flag and
-                # reason — and the streak never regresses.
-                cur_streak = st.get("failure_streak")
-                cur_streak = cur_streak if _is_int(cur_streak) \
-                    else 0
-                st["failure_streak"] = max(cur_streak,
-                                           intent["streak_after"])
+                # for the KILL flag. The intent's kill values
+                # describe journal time; a kill engaged AFTER the
+                # intent was journaled (e.g. a manual kill
+                # persisted through the state-file fallback while
+                # this intent sat pending) is NEWER than the
+                # intent and must survive replay verbatim — flag
+                # and reason. This merge is independent of the
+                # streak merge below (fix round 8).
                 if st.get("killed"):
                     pass  # a later kill + its reason survive
                 elif intent["kill_after"]:
@@ -1813,10 +1848,42 @@ class Cage:
                 else:
                     st["killed"] = False
                     st["kill_reason"] = intent["kill_reason_after"]
+                # F4 (fix round 8): the STREAK merge is ordered
+                # by outcome_seq. base_seq is the outcome_seq at
+                # journal time; equality means no newer outcome
+                # has been applied since, so streak_after applies
+                # ABSOLUTELY — a journaled success resets the
+                # streak to 0 (the T1 rule counts CONSECUTIVE
+                # failures; round 7's max() kept the old streak
+                # here and lost the reset for good). A moved-on
+                # sequence means a genuinely newer outcome owns
+                # the streak: a stale success reset is skipped, a
+                # failure keeps the max rule, and the anomaly is
+                # audited, never silent.
+                if cur_seq == intent["base_seq"]:
+                    st["failure_streak"] = intent["streak_after"]
+                else:
+                    self._audit({
+                        "event":
+                            "outcome_replay_ordering_anomaly",
+                        "outcome_id": oid,
+                        "intent_base_seq": intent["base_seq"],
+                        "state_outcome_seq": cur_seq,
+                        "success": bool(intent["success"])})
+                    if not intent["success"]:
+                        cur_streak = st.get("failure_streak")
+                        cur_streak = cur_streak \
+                            if _is_int(cur_streak) else 0
+                        st["failure_streak"] = max(
+                            cur_streak, intent["streak_after"])
             else:
                 st["failure_streak"] = intent["streak_after"]
                 st["killed"] = intent["kill_after"]
                 st["kill_reason"] = intent["kill_reason_after"]
+            # Exactly one sequence increment per applied outcome,
+            # on the immediate and replay paths alike; the
+            # sequence never regresses.
+            st["outcome_seq"] = cur_seq + 1
             st["outcomes"].append(oid)
             cur_applied = st.get("applied_outcomes")
             cur_applied = list(cur_applied) \
@@ -1894,7 +1961,21 @@ class Cage:
         a pending intent that recovery completes BEFORE any
         later evaluation can authorize — the release can no
         longer be visible with the kill switch not yet in
-        effect. Returns the resulting cage state; raises
+        effect.
+
+        Fix round 8: outcomes are explicitly ORDERED. The state
+        carries outcome_seq (outcomes applied); each intent
+        records base_seq (the outcome_seq at journal time, read
+        from the state loaded under this same lock hold — after
+        the recovery step above, so any earlier intent has
+        already been completed and sequenced). Replay uses the
+        pair to decide the streak: equal sequences apply
+        streak_after absolutely (a recovered success resets the
+        streak, as the consecutive-failure rule requires);
+        a moved-on sequence keeps the newer outcome's streak.
+        The kill merge stays round 7's monotonic rule,
+        independent of the counter. Returns the resulting cage
+        state; raises
         ValueError when the outcome is unverifiable, its claim
         binding mismatches, or state is unusable."""
         if not isinstance(outcome_id, str) or not outcome_id:
@@ -1999,6 +2080,7 @@ class Cage:
                 "tx_sha256": dig if bound else None,
                 "result": result, "success": bool(success),
                 "release": release,
+                "base_seq": int(st.get("outcome_seq") or 0),
                 "streak_after": streak_after,
                 "kill_after": kill_after,
                 "kill_reason_after": kill_reason_after}

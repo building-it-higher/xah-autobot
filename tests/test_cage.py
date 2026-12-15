@@ -2895,18 +2895,22 @@ check("F4rrrrrr with no newer kill in place, replay of a pending "
 
 # ---------- F4rrrrrr: replay never regresses the streak --------------
 # A state whose streak has advanced past the intent's
-# streak_after (written here directly, standing in for any newer
-# durable state) keeps the higher streak when the older intent
-# replays; the outcome id is still applied exactly once.
+# streak_after keeps the higher streak when the older intent
+# replays; the outcome id is still applied exactly once. Fix
+# round 8 makes the ordering explicit: the state below carries
+# outcome_seq 5 (five newer outcomes applied — the durable
+# source of the streak of 5) against the intent's base_seq 0,
+# so replay takes the anomaly branch and the failure max rule.
 env = Env()
 intent = {"status": "intent", "kind": "outcome",
           "outcome_id": "hand-intent", "claim_id": None,
           "tx_sha256": None, "result": "failure", "success": False,
-          "release": False, "streak_after": 1, "kill_after": False,
-          "kill_reason_after": None}
+          "release": False, "base_seq": 0, "streak_after": 1,
+          "kill_after": False, "kill_reason_after": None}
 env.cage.outcome_journal_path.write_text(json.dumps(intent))
 state_doc = json.loads(env.cage.state_path.read_text())
 state_doc["failure_streak"] = 5
+state_doc["outcome_seq"] = 5
 env.cage.state_path.write_text(json.dumps(state_doc))
 cage2 = A.Cage(
     env.cage.data_dir, policy(), cage_config(), signer=env.signer,
@@ -2916,10 +2920,174 @@ cage2 = A.Cage(
 state_done = json.loads(cage2.state_path.read_text())
 check("F4rrrrrr replay never regresses the failure streak: an "
       "intent with streak_after 1 replayed over a state already "
-      "at 5 leaves the streak at 5 and applies the outcome once",
+      "at 5 (outcome_seq 5 > base_seq 0) leaves the streak at 5 "
+      "and applies the outcome once",
       state_done["failure_streak"] == 5
+      and state_done["outcome_seq"] == 6
       and "hand-intent" in state_done["applied_outcomes"]
       and not env.cage.outcome_journal_path.exists())
+
+# ---------- F4rrrrrrr: a replayed success applies its reset ---------
+# SOL fix round 8 (the ONLY open item, a P2): round 7's replay
+# took max(current, streak_after) — right for a failure, wrong
+# for a SUCCESS (streak_after 0): the old streak survived, the
+# success was marked applied, the journal cleared, and the
+# reset was lost permanently. Outcomes are now ordered by
+# outcome_seq / base_seq: with no newer outcome applied since
+# journaling, replay applies streak_after ABSOLUTELY, so a
+# recovered success resets the counter exactly once — the T1
+# rule counts CONSECUTIVE validated failures.
+env = Env()
+env.reg_outcome("sr-fail-one", "failure")
+st1 = env.cage.record_outcome("sr-fail-one")
+env.reg_outcome("sr-fail-two", "failure")
+st2 = env.cage.record_outcome("sr-fail-two")
+env.reg_outcome("sr-success", "success")
+orig_awj = A.Cage._atomic_write_json
+
+def _state_write_boom5(path_, obj):
+    if Path(path_) == env.cage.state_path:
+        raise OSError("state write boom")
+    return orig_awj(path_, obj)
+
+env.cage._atomic_write_json = _state_write_boom5
+raised = False
+try:
+    env.cage.record_outcome("sr-success")
+except OSError:
+    raised = True
+del env.cage._atomic_write_json
+intent_mid = json.loads(env.cage.outcome_journal_path.read_text())
+state_mid = json.loads(env.cage.state_path.read_text())
+mid_split = (
+    intent_mid["base_seq"] == 2
+    and intent_mid["streak_after"] == 0
+    and state_mid["failure_streak"] == 2
+    and state_mid["outcome_seq"] == 2
+    and "sr-success" not in state_mid["applied_outcomes"])
+cage2 = A.Cage(
+    env.cage.data_dir, policy(), cage_config(), signer=env.signer,
+    evidence_reader=env.reader, clock=env.clock,
+    operator_verifier=lambda proof: proof == OP_TOKEN,
+    outcome_verifier=lambda oid: env.outcomes.get(oid))
+state_after = json.loads(cage2.state_path.read_text())
+view2 = bal_ev(balance_xah="50", reserve_xah="2")
+prop2, path2 = env.propose(
+    pay_tx(Sequence=2, Amount=C.xah_to_drops(Decimal("0.1"))))
+r_next = cage2.evaluate(prop2, path2,
+                        pay_ctx(prop=prop2, balance_evidence=view2))
+st_retry = cage2.record_outcome("sr-success")
+env.reg_outcome("sr-fail-three", "failure")
+st_next = cage2.record_outcome("sr-fail-three")
+state_final = json.loads(cage2.state_path.read_text())
+check("F4rrrrrrr two failures, then a validated success "
+      "interrupted after the journal write: recovery applies "
+      "the success reset exactly once (streak 0, outcome_seq 3), "
+      "evaluation proceeds on its merits, a retry is a no-op, "
+      "and the next single failure leaves the streak at 1 "
+      "with NO kill",
+      st1["failure_streak"] == 1 and st1["outcome_seq"] == 1
+      and st2["failure_streak"] == 2 and st2["outcome_seq"] == 2
+      and raised and mid_split
+      and not env.cage.outcome_journal_path.exists()
+      and state_after["failure_streak"] == 0
+      and state_after["killed"] is False
+      and state_after["outcome_seq"] == 3
+      and state_after["applied_outcomes"].count("sr-success") == 1
+      and r_next["allowed"] and env.signer.calls == 1
+      and st_retry["failure_streak"] == 0
+      and st_retry["outcome_seq"] == 3
+      and st_next["failure_streak"] == 1
+      and st_next["killed"] is False
+      and state_final["outcome_seq"] == 4)
+
+# ---------- F4rrrrrrr: reset applies, a meanwhile kill survives ------
+# The kill merge stays round 7's monotonic rule, INDEPENDENT of
+# the counter: a manual kill engaged while the success intent
+# sat pending survives the replay verbatim — and the success
+# reset still applies underneath it.
+env = Env()
+env.reg_outcome("kr-fail-one", "failure")
+env.cage.record_outcome("kr-fail-one")
+env.reg_outcome("kr-fail-two", "failure")
+env.cage.record_outcome("kr-fail-two")
+env.reg_outcome("kr-success", "success")
+orig_awj = A.Cage._atomic_write_json
+
+def _state_write_boom6(path_, obj):
+    if Path(path_) == env.cage.state_path:
+        raise OSError("state write boom")
+    return orig_awj(path_, obj)
+
+env.cage._atomic_write_json = _state_write_boom6
+raised = False
+try:
+    env.cage.record_outcome("kr-success")
+except OSError:
+    raised = True
+del env.cage._atomic_write_json
+engaged = env.cage.engage_kill("manual drill (operator stop)")
+state_mid = json.loads(env.cage.state_path.read_text())
+cage2 = A.Cage(
+    env.cage.data_dir, policy(), cage_config(), signer=env.signer,
+    evidence_reader=env.reader, clock=env.clock,
+    operator_verifier=lambda proof: proof == OP_TOKEN,
+    outcome_verifier=lambda oid: env.outcomes.get(oid))
+state_done = json.loads(cage2.state_path.read_text())
+check("F4rrrrrrr a success replayed over a meanwhile manual "
+      "kill: the reset applies (streak 0) AND the engaged kill "
+      "and its reason survive verbatim",
+      raised and engaged is True
+      and state_mid["killed"] is True
+      and state_mid["failure_streak"] == 2
+      and state_mid["outcome_seq"] == 2
+      and env.cage.outcome_journal_path.exists() is False
+      and state_done["failure_streak"] == 0
+      and state_done["killed"] is True
+      and state_done["kill_reason"] == "manual drill (operator stop)"
+      and state_done["outcome_seq"] == 3
+      and state_done["applied_outcomes"].count("kr-success") == 1)
+
+# ---------- F4rrrrrrr: a stale success reset is not applied ----------
+# The other ordering branch: the intent's base_seq (1) is BEHIND
+# the state's outcome_seq (2) — a genuinely newer outcome was
+# applied after this success was journaled, so the success is
+# no longer the latest word on the streak. Replay still marks
+# it applied and clears the journal, but does NOT apply the
+# reset, and the anomaly lands in the audit log. The next
+# failure then counts from the un-reset streak and trips.
+env = Env()
+env.reg_outcome("an-fail-one", "failure")
+env.cage.record_outcome("an-fail-one")
+env.reg_outcome("an-fail-two", "failure")
+env.cage.record_outcome("an-fail-two")
+intent = {"status": "intent", "kind": "outcome",
+          "outcome_id": "an-stale-success", "claim_id": None,
+          "tx_sha256": None, "result": "success", "success": True,
+          "release": False, "base_seq": 1, "streak_after": 0,
+          "kill_after": False, "kill_reason_after": None}
+env.cage.outcome_journal_path.write_text(json.dumps(intent))
+cage2 = A.Cage(
+    env.cage.data_dir, policy(), cage_config(), signer=env.signer,
+    evidence_reader=env.reader, clock=env.clock,
+    operator_verifier=lambda proof: proof == OP_TOKEN,
+    outcome_verifier=lambda oid: env.outcomes.get(oid))
+state_done = json.loads(cage2.state_path.read_text())
+audit_text = env.cage.audit_path.read_text()
+env.reg_outcome("an-fail-three", "failure")
+st_next = cage2.record_outcome("an-fail-three")
+check("F4rrrrrrr an intent whose base_seq is behind the "
+      "state's outcome_seq: replay marks the stale success "
+      "applied but does NOT apply its reset (streak stays 2), "
+      "the ordering anomaly is audited, and the next failure "
+      "trips the kill from the un-reset streak",
+      state_done["failure_streak"] == 2
+      and state_done["outcome_seq"] == 3
+      and "an-stale-success" in state_done["applied_outcomes"]
+      and not env.cage.outcome_journal_path.exists()
+      and "outcome_replay_ordering_anomaly" in audit_text
+      and st_next["failure_streak"] == 3
+      and st_next["killed"] is True)
 
 failed = [n for n, ok in PASS if not ok]
 print(f"\n{len(PASS) - len(failed)}/{len(PASS)} cage tests passed")
