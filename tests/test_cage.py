@@ -2668,6 +2668,259 @@ check("F4rrrrr a release record bound to ANOTHER claim (wrong "
       and any("bound to a different claim" in d
               for d in r_wrong_digest["denials"]))
 
+# ---------- F4rrrrrr: pending outcome gates the signer handoff -------
+# SOL fix round 7, gap 1: an evaluation that has ALREADY passed its
+# claim step sits in the unlocked interval before handoff. In that
+# interval the outcome recorder journals the third failure and lands
+# its claims receipt, then its kill-state write fails. Round 6
+# recovered only at load / evaluation start / claim section, so the
+# handoff checked the stale (un-killed) flag and reached the stub.
+# Now the handoff itself recovers the pending outcome inside the
+# final signer lock and re-reads the kill state before invoking.
+env = Env()
+env.reg_outcome("hf-fail-one", "failure")
+env.cage.record_outcome("hf-fail-one")
+env.reg_outcome("hf-fail-two", "failure")
+st_two = env.cage.record_outcome("hf-fail-two")
+view = bal_ev(balance_xah="13.25", reserve_xah="2")
+prop, path = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view))
+env.reg_outcome("hf-fail-three", {
+    "result": "validated_failure", "claim_id": r1["claim_id"],
+    "tx_sha256": r1["tx_sha256"]})
+orig_awj = A.Cage._atomic_write_json
+hook_state = {}
+
+def _handoff_pause_hook():
+    def _state_write_boom(path_, obj):
+        if Path(path_) == env.cage.state_path:
+            raise OSError("state write boom")
+        return orig_awj(path_, obj)
+    env.cage._atomic_write_json = _state_write_boom
+    try:
+        env.cage.record_outcome("hf-fail-three")
+        hook_state["raised"] = False
+    except OSError:
+        hook_state["raised"] = True
+    finally:
+        del env.cage._atomic_write_json
+    hook_state["intent_pending"] = \
+        env.cage.outcome_journal_path.exists()
+    hook_state["streak_mid"] = json.loads(
+        env.cage.state_path.read_text())["failure_streak"]
+
+env.cage.pre_handoff_hook = _handoff_pause_hook
+prop2, path2 = env.propose(
+    pay_tx(Sequence=2, Amount=C.xah_to_drops(Decimal("0.1"))))
+view2 = bal_ev(balance_xah="50", reserve_xah="2")
+r2 = env.cage.evaluate(prop2, path2,
+                       pay_ctx(prop=prop2, balance_evidence=view2))
+state_done = json.loads(env.cage.state_path.read_text())
+st_again = env.cage.record_outcome("hf-fail-three")
+check("F4rrrrrr an evaluation paused after its claim step while "
+      "the third outcome is interrupted before the kill-state "
+      "write: the handoff recovers the pending outcome and the "
+      "recovered kill blocks the stub — zero additional signer "
+      "calls, outcome applied exactly once",
+      st_two["failure_streak"] == 2 and r1["allowed"]
+      and hook_state.get("raised") is True
+      and hook_state.get("intent_pending") is True
+      and hook_state.get("streak_mid") == 2
+      and not r2["allowed"] and r2["usable"] is False
+      and env.signer.calls == 1
+      and any("kill switch" in d for d in r2["denials"])
+      and not env.cage.outcome_journal_path.exists()
+      and state_done["failure_streak"] == 3
+      and state_done["killed"] is True
+      and st_again["failure_streak"] == 3)
+
+# ---------- F4rrrrrr: unrecoverable outcome denies the handoff -------
+# Same pause, but recovery itself still fails at handoff (claims
+# AND state writes faulted): the handoff must DENY, make zero
+# signer calls, RETAIN the claim (never release it), and leave the
+# intent pending so a later recovery applies it exactly once.
+env = Env()
+env.reg_outcome("hb-fail-one", "failure")
+env.cage.record_outcome("hb-fail-one")
+env.reg_outcome("hb-fail-two", "failure")
+env.cage.record_outcome("hb-fail-two")
+view = bal_ev(balance_xah="13.25", reserve_xah="2")
+prop, path = env.propose(offer_tx(), action="buy")
+r1 = env.cage.evaluate(prop, path,
+                       offer_ctx(prop=prop, balance_evidence=view))
+env.reg_outcome("hb-fail-three", {
+    "result": "validated_failure", "claim_id": r1["claim_id"],
+    "tx_sha256": r1["tx_sha256"]})
+orig_awj = A.Cage._atomic_write_json
+hook_state2 = {}
+
+def _both_writes_boom(path_, obj):
+    if Path(path_) in (env.cage.claims_path, env.cage.state_path):
+        raise OSError("write boom")
+    return orig_awj(path_, obj)
+
+def _handoff_block_hook():
+    env.cage._atomic_write_json = _both_writes_boom
+    try:
+        env.cage.record_outcome("hb-fail-three")
+        hook_state2["raised"] = False
+    except OSError:
+        hook_state2["raised"] = True
+    # the faults stay in place: the handoff's recovery attempt
+    # must fail too
+    hook_state2["intent_pending"] = \
+        env.cage.outcome_journal_path.exists()
+
+env.cage.pre_handoff_hook = _handoff_block_hook
+prop2, path2 = env.propose(
+    pay_tx(Sequence=2, Amount=C.xah_to_drops(Decimal("0.1"))))
+view2 = bal_ev(balance_xah="50", reserve_xah="2")
+r2 = env.cage.evaluate(prop2, path2,
+                       pay_ctx(prop=prop2, balance_evidence=view2))
+del env.cage._atomic_write_json
+claims_blocked = json.loads(env.cage.claims_path.read_text())
+blocked_claim = claims_blocked["claims"][r2["tx_sha256"]]
+intent_still = env.cage.outcome_journal_path.exists()
+st_late = env.cage.record_outcome("hb-fail-three")
+state_late = json.loads(env.cage.state_path.read_text())
+check("F4rrrrrr recovery itself still failing at the handoff: "
+      "the handoff denies with zero signer calls, the claim is "
+      "RETAINED (not released), the intent stays pending, and a "
+      "later successful recovery applies the outcome exactly once",
+      r1["allowed"] and hook_state2.get("raised") is True
+      and hook_state2.get("intent_pending") is True
+      and not r2["allowed"] and r2["usable"] is False
+      and r2["retained_for_reconciliation"] is True
+      and any("pending outcome" in d for d in r2["denials"])
+      and env.signer.calls == 1
+      and blocked_claim["status"] == "claimed"
+      and intent_still
+      and not env.cage.outcome_journal_path.exists()
+      and st_late["failure_streak"] == 3
+      and state_late["killed"] is True)
+
+# ---------- F4rrrrrr: replay never undoes a newer kill ---------------
+# SOL fix round 7, gap 2: an older outcome intent (kill_after
+# False) sits pending while a NEWER manual kill lands through the
+# STATE-ONLY route (marker write fails, state fallback succeeds).
+# Round-6 replay wrote the intent's absolute kill_after/reason
+# over the state, clearing the manual kill. Replay is now
+# monotonic: an engaged kill and its reason survive verbatim.
+env = Env()
+env.reg_outcome("old-fail", "failure")
+orig_awj = A.Cage._atomic_write_json
+
+def _state_write_boom3(path_, obj):
+    if Path(path_) == env.cage.state_path:
+        raise OSError("state write boom")
+    return orig_awj(path_, obj)
+
+env.cage._atomic_write_json = _state_write_boom3
+raised = False
+try:
+    env.cage.record_outcome("old-fail")
+except OSError:
+    raised = True
+del env.cage._atomic_write_json
+intent_doc = json.loads(env.cage.outcome_journal_path.read_text())
+
+def _marker_boom(path_, obj):
+    raise OSError("marker write boom")
+
+env.cage._durable_marker_write = _marker_boom
+engaged = env.cage.engage_kill("manual drill (operator stop)")
+del env.cage._durable_marker_write
+marker_absent_mid = not env.cage.kill_path.exists()
+state_mid = json.loads(env.cage.state_path.read_text())
+cage2 = A.Cage(
+    env.cage.data_dir, policy(), cage_config(), signer=env.signer,
+    evidence_reader=env.reader, clock=env.clock,
+    operator_verifier=lambda proof: proof == OP_TOKEN,
+    outcome_verifier=lambda oid: env.outcomes.get(oid))
+state_done = json.loads(cage2.state_path.read_text())
+check("F4rrrrrr replay of an older outcome intent (kill_after "
+      "false) preserves a NEWER kill engaged through the "
+      "state-only route — flag and reason survive verbatim, and "
+      "the outcome still applies exactly once",
+      raised and intent_doc["kill_after"] is False
+      and engaged is True
+      and marker_absent_mid
+      and state_mid["killed"] is True
+      and state_mid["kill_reason"] == "manual drill (operator stop)"
+      and not env.cage.outcome_journal_path.exists()
+      and state_done["killed"] is True
+      and state_done["kill_reason"] == "manual drill (operator stop)"
+      and state_done["failure_streak"] == 1
+      and "old-fail" in state_done["applied_outcomes"])
+
+# ---------- F4rrrrrr: replay engages the intent's own kill -----------
+# The other direction: no newer kill exists, and the pending
+# intent's kill_after is true — replay must still engage it.
+env = Env()
+env.reg_outcome("rk-fail-one", "failure")
+env.cage.record_outcome("rk-fail-one")
+env.reg_outcome("rk-fail-two", "failure")
+env.cage.record_outcome("rk-fail-two")
+env.reg_outcome("rk-fail-three", "failure")
+orig_awj = A.Cage._atomic_write_json
+
+def _state_write_boom4(path_, obj):
+    if Path(path_) == env.cage.state_path:
+        raise OSError("state write boom")
+    return orig_awj(path_, obj)
+
+env.cage._atomic_write_json = _state_write_boom4
+raised = False
+try:
+    env.cage.record_outcome("rk-fail-three")
+except OSError:
+    raised = True
+del env.cage._atomic_write_json
+cage2 = A.Cage(
+    env.cage.data_dir, policy(), cage_config(), signer=env.signer,
+    evidence_reader=env.reader, clock=env.clock,
+    operator_verifier=lambda proof: proof == OP_TOKEN,
+    outcome_verifier=lambda oid: env.outcomes.get(oid))
+state_done = json.loads(cage2.state_path.read_text())
+check("F4rrrrrr with no newer kill in place, replay of a pending "
+      "intent whose kill_after is true engages the kill with the "
+      "intent's reason and the full streak",
+      raised and env.cage.outcome_journal_path.exists() is False
+      and state_done["failure_streak"] == 3
+      and state_done["killed"] is True
+      and isinstance(state_done["kill_reason"], str)
+      and state_done["kill_reason"].startswith(
+          "validated-failure streak"))
+
+# ---------- F4rrrrrr: replay never regresses the streak --------------
+# A state whose streak has advanced past the intent's
+# streak_after (written here directly, standing in for any newer
+# durable state) keeps the higher streak when the older intent
+# replays; the outcome id is still applied exactly once.
+env = Env()
+intent = {"status": "intent", "kind": "outcome",
+          "outcome_id": "hand-intent", "claim_id": None,
+          "tx_sha256": None, "result": "failure", "success": False,
+          "release": False, "streak_after": 1, "kill_after": False,
+          "kill_reason_after": None}
+env.cage.outcome_journal_path.write_text(json.dumps(intent))
+state_doc = json.loads(env.cage.state_path.read_text())
+state_doc["failure_streak"] = 5
+env.cage.state_path.write_text(json.dumps(state_doc))
+cage2 = A.Cage(
+    env.cage.data_dir, policy(), cage_config(), signer=env.signer,
+    evidence_reader=env.reader, clock=env.clock,
+    operator_verifier=lambda proof: proof == OP_TOKEN,
+    outcome_verifier=lambda oid: env.outcomes.get(oid))
+state_done = json.loads(cage2.state_path.read_text())
+check("F4rrrrrr replay never regresses the failure streak: an "
+      "intent with streak_after 1 replayed over a state already "
+      "at 5 leaves the streak at 5 and applies the outcome once",
+      state_done["failure_streak"] == 5
+      and "hand-intent" in state_done["applied_outcomes"]
+      and not env.cage.outcome_journal_path.exists())
+
 failed = [n for n, ok in PASS if not ok]
 print(f"\n{len(PASS) - len(failed)}/{len(PASS)} cage tests passed")
 if failed:

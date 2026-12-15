@@ -1732,7 +1732,7 @@ class Cage:
             return False
         return True
 
-    def _apply_outcome_intent_locked(self, intent):
+    def _apply_outcome_intent_locked(self, intent, replay=False):
         """Apply ONE outcome intent (caller holds the cage lock):
         whichever of the claims-document write (release +
         receipt) and the state write (streak/kill + applied set)
@@ -1740,7 +1740,16 @@ class Cage:
         the intent is cleared. Returns ("applied", state) or
         ("blocked", None). Idempotent: when both writes are
         already reflected, only the clear happens — the outcome
-        is applied EXACTLY ONCE."""
+        is applied EXACTLY ONCE.
+
+        The immediate apply inside record_outcome (replay=False)
+        uses the intent's absolute post-outcome values: the
+        intent was computed from the state loaded under this
+        same lock hold, so nothing newer exists. RECOVERY
+        (replay=True) is monotonic instead (F4, fix round 7):
+        the intent may be older than the current state, so
+        replay never clears a kill engaged after the intent was
+        journaled and never regresses the streak."""
         if not self._valid_outcome_intent(intent):
             return "blocked", None
         oid = intent["outcome_id"]
@@ -1781,9 +1790,33 @@ class Cage:
         applied = set(st.get("outcomes") or [])
         applied.update(st.get("applied_outcomes") or [])
         if oid not in applied:
-            st["failure_streak"] = intent["streak_after"]
-            st["killed"] = intent["kill_after"]
-            st["kill_reason"] = intent["kill_reason_after"]
+            if replay:
+                # F4 (fix round 7): recovery replay is MONOTONIC
+                # for the kill flag and the failure streak. The
+                # intent's absolute values describe the state at
+                # journal time; a kill engaged AFTER the intent
+                # was journaled (e.g. a manual kill persisted
+                # through the state-file fallback while this
+                # intent sat pending) is NEWER than the intent
+                # and must survive replay verbatim — flag and
+                # reason — and the streak never regresses.
+                cur_streak = st.get("failure_streak")
+                cur_streak = cur_streak if _is_int(cur_streak) \
+                    else 0
+                st["failure_streak"] = max(cur_streak,
+                                           intent["streak_after"])
+                if st.get("killed"):
+                    pass  # a later kill + its reason survive
+                elif intent["kill_after"]:
+                    st["killed"] = True
+                    st["kill_reason"] = intent["kill_reason_after"]
+                else:
+                    st["killed"] = False
+                    st["kill_reason"] = intent["kill_reason_after"]
+            else:
+                st["failure_streak"] = intent["streak_after"]
+                st["killed"] = intent["kill_after"]
+                st["kill_reason"] = intent["kill_reason_after"]
             st["outcomes"].append(oid)
             cur_applied = st.get("applied_outcomes")
             cur_applied = list(cur_applied) \
@@ -1812,7 +1845,8 @@ class Cage:
         intent = self._outcome_intent_pending()
         if intent is None:
             return "none"
-        status, _st = self._apply_outcome_intent_locked(intent)
+        status, _st = self._apply_outcome_intent_locked(
+            intent, replay=True)
         return "recovered" if status == "applied" else "blocked"
 
     def record_outcome(self, outcome_id):
@@ -3016,6 +3050,32 @@ class Cage:
         handoff_token = None
         signature = None
         with self._locked():
+            # F4 (fix round 7): the pending-outcome gate covers
+            # the signer handoff itself. Recovery at evaluation
+            # start and in the claim section is not enough: this
+            # evaluation released the lock after its claim step,
+            # and an outcome recorder could journal an intent in
+            # that interval and fail before its kill-state write.
+            # A pending intent is therefore recovered HERE, in
+            # the final signer lock, and the kill state is
+            # re-read from the recovered state before the stub is
+            # invoked. If recovery cannot complete, the handoff
+            # DENIES — zero signer calls, and the claim is
+            # RETAINED (not released): the evaluation may be
+            # retried once the outcome transaction can complete.
+            if self._outcome_intent_pending() is not None:
+                try:
+                    handoff_recovery = \
+                        self._recover_outcome_locked()
+                except Exception:
+                    handoff_recovery = "blocked"
+                if handoff_recovery == "blocked":
+                    result["retained_for_reconciliation"] = True
+                    denials.append(
+                        "a pending outcome transaction could not "
+                        "be recovered — refusing signer handoff "
+                        "(F4)")
+                    return
             killed_now, kerr = self._kill_engaged()
             if kerr:
                 denials.append(kerr)
