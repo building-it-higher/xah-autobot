@@ -19,7 +19,9 @@ from decimal import Decimal
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent.parent / "bin"
-sys.path.insert(0, "/home/hatch/workspace/tools/xrpl-pkgs")
+_xrpl_pkgs = os.environ.get("XRPL_PKGS")
+if _xrpl_pkgs:
+    sys.path.insert(0, _xrpl_pkgs)
 
 
 def load(path, as_name):

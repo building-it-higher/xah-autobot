@@ -24,7 +24,9 @@ TMP = tempfile.mkdtemp(prefix="xahau-recovery-test-")
 os.environ["XAHAU_DATA_DIR"] = TMP
 
 BIN = Path(__file__).resolve().parent.parent / "bin"
-sys.path.insert(0, "/home/hatch/workspace/tools/xrpl-pkgs")
+_xrpl_pkgs = os.environ.get("XRPL_PKGS")
+if _xrpl_pkgs:
+    sys.path.insert(0, _xrpl_pkgs)
 sys.path.insert(0, str(BIN))
 
 

@@ -1,3 +1,55 @@
+# XAH Autobot
+
+A no-human-in-the-loop $XAH accumulator that runs only inside a cage.
+
+An external proposer suggests trades (Grok = A: the proposer proposes,
+the cage disposes — no model sits inside the safety boundary). The cage
+is deterministic code that enforces the rules before anything can be
+signed: per-transaction and rolling-24h caps, an asset/destination
+allowlist, a recorded limit price and an expiry of ≤24h on every offer,
+and a kill switch that trips on three consecutive validated failures.
+Anything outside the cage is refused before signing. The signer shipped
+in this repo is a **stub**: it returns a digest of the transaction it
+*would* have signed, and signs nothing.
+
+> ⚠️ **Stub signer only — read this before wiring anything up.**
+> This code cannot sign or submit a transaction. There is no real
+> signer, no seed handling, and no submission path in this repo, by
+> design. Do not wire a real signer into it and point it at funds you
+> care about. The cage is testnet-stage evidence — audited, but not a
+> production trading system.
+
+## Status
+
+| Phase | State |
+|---|---|
+| T0 — source regression | ✓ Inherited suites green, 282/282 |
+| T1 — the cage | **SOL-CLEARED** at `e822837`. Findings F1–F7 all closed across eight fix rounds; the clearance covers the stub-only testnet cage. |
+| T2 — dry-run | **In progress.** Live xahau-testnet reads, stub signer, ≥7 days and ≥50 proposals. Results land here as updates. |
+| T3 — live testnet signing | Not built |
+| Mainnet | **No.** No mainnet signer, no DAO treasury connection — and neither is a default next step. A treasury mandate would need its own DAO proposal and legal review. |
+
+## The Autobot layer
+
+- `bin/autobot_cage.py` — the cage: caps, allowlist, kill switch,
+  claim/reservation journal, crash-safe outcome recovery. Stub signer
+  only.
+- `bin/autobot_t2_runner.py` — the T2 dry-run loop: testnet reads in,
+  proposals through the cage, every verdict logged.
+- `tests/test_cage.py`, `tests/test_t2_runner.py` — the cage and
+  runner suites.
+
+---
+
+## The base layer
+
+Everything below is the **Xahau Agent Skill** — the propose-only skill
+this fork builds on. Its safety model is the opposite end of the same
+idea: there, a human taps approve on every transaction. The Autobot
+replaces the tap with the cage above, and inherits the skill's policy
+engine, hash-bound proposal envelopes, and spend tracking.
+`SKILL.md`, `PLAN.md`, and `QUICKSTART.md` describe this base layer.
+
 # Xahau Agent Skill
 
 Let your AI agent move XAH and use Xahau apps — with you approving every
