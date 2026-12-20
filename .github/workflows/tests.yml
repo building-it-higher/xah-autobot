@@ -1,0 +1,54 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # The suites take the xrpl package location from XRPL_PKGS
+      # (the directory containing the xrpl package). Point it at the
+      # installed environment's purelib.
+      - name: Set XRPL_PKGS
+        run: echo "XRPL_PKGS=$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" >> "$GITHUB_ENV"
+
+      # Every suite is a standalone script. Each exits non-zero if any
+      # check fails, so a red step names the failing suite.
+
+      - name: Cage (expect 180/180)
+        run: python3 tests/test_cage.py
+
+      - name: T2 runner (expect 15/15)
+        run: python3 tests/test_t2_runner.py
+
+      - name: Envelope (inherited)
+        run: python3 tests/test_envelope.py
+
+      - name: P1 (inherited)
+        run: python3 tests/test_p1.py
+
+      - name: Phase 2 (inherited)
+        run: python3 tests/test_phase2.py
+
+      - name: Recovery (inherited)
+        run: python3 tests/test_recovery.py
+
+      - name: Remit (inherited)
+        run: python3 tests/test_remit.py
+
+      - name: URITokens (inherited)
+        run: python3 tests/test_uritokens.py
+
+      - name: Validation (inherited)
+        run: python3 tests/test_validation.py
