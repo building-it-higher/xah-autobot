@@ -13,7 +13,8 @@
 - Testnet Plan: https://github.com/building-it-higher/xah-autobot/wiki/Testnet-Plan
 
 Status: T0 complete (282/282) · T1 cage SOL-cleared at e822837
-(findings F1–F7 closed) · T2 dry-run in progress · T3 not built ·
+(findings F1–F7 closed) · T2 dry-run complete (516 proposals,
+99 allowed / 417 denied, 0 kills) · T3 not built ·
 mainnet: no. Release tag t1-cleared at c437238.
 Tests: cage 180/180, t2_runner 15/15, inherited 282/282.
 License: MIT. Language: Python 3.12.

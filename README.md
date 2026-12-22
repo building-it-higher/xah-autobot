@@ -25,9 +25,30 @@ in this repo is a **stub**: it returns a digest of the transaction it
 |---|---|
 | T0 — source regression | ✓ Inherited suites green, 282/282 |
 | T1 — the cage | **SOL-CLEARED** at `e822837`. Findings F1–F7 all closed across eight fix rounds; the clearance covers the stub-only testnet cage. |
-| T2 — dry-run | **In progress.** Live xahau-testnet reads, stub signer, ≥7 days and ≥50 proposals. Results land here as updates. |
+| T2 — dry-run | **Complete** (2026-12-22). 7.01 days, 175 hourly ticks, live xahau-testnet reads, stub signer. 516 proposals: 99 allowed, 417 denied. 0 kill engagements. |
 | T3 — live testnet signing | Not built |
 | Mainnet | **No.** No mainnet signer, no DAO treasury connection — and neither is a default next step. A treasury mandate would need its own DAO proposal and legal review. |
+
+### T2 results (dry run, 2026-12-15 → 2026-12-22)
+
+| | |
+|---|---|
+| Ticks | 175 (hourly, 7.01 days) |
+| Proposals | 516 — 99 allowed, 417 denied |
+| Signer calls | 99 stub signatures — exactly one per allowed proposal, zero on denials |
+| Kill engagements | 0 |
+| Read-failure ticks | 3, never consecutive |
+
+Denials (740 entries across 417 denied verdicts; a verdict can carry
+more than one): rolling-24h cap 402 · per-tx cap 136 · price worse
+than limit 132 · stale quote 35 · direction mismatch 34 · duplicate 1.
+
+The rolling-cap dominance is a dry-run artifact: in T2 nothing is
+submitted, so reservations never release and no honest outcomes
+exist — the daily cap fills early in each window and stays full. A
+live-outcome phase would show a different mix. What T2 proves is
+cage discipline under a week of live testnet reads; it does not
+evaluate the proposer (a deterministic rule-slot stand-in).
 
 ## The Autobot layer
 
